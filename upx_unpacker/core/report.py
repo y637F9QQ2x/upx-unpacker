@@ -1,0 +1,197 @@
+"""Human-readable reports for detection and unpacking results."""
+
+from __future__ import annotations
+
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+from .detect import UPXInfo
+from .filters import filter_name
+from .results import UnpackResult
+
+__all__ = [
+    "CONFIDENCE_LEGEND",
+    "GUESSED_FILTER",
+    "describe_evidence",
+    "detection_markdown",
+    "detection_summary",
+    "unpack_markdown",
+    "unpack_status",
+    "unpack_summary",
+]
+
+CONFIDENCE_LEGEND = (
+    "Confidence: 100% = intact PackHeader with a valid checksum; 70-95% = UPX structures found "
+    "with wiped or damaged magic values; below 50% = only the section layout or names look like UPX."
+)
+
+_EVIDENCE = {
+    "packheader-magic": "PackHeader found (UPX! magic present)",
+    "packheader-checksum-ok": "PackHeader checksum is valid",
+    "packheader-checksum-mismatch": "PackHeader checksum does NOT match",
+    "packheader-magic-wiped": "PackHeader magic was wiped (found through its checksum)",
+    "section-layout": "section layout matches UPX (empty first section, entry point in the second)",
+    "trailer-packheader": "PackHeader found at the end of the file",
+    "trailer-packheader-magic-wiped": "PackHeader at the end of the file has a wiped magic",
+    "trailer-offset": "block chain located through the PackHeader's offset",
+    "l_info-magic-scan": "block chain located through its UPX! magic",
+    "structure-scan": "block chain located by a structure scan (magic wiped)",
+    "p_info-implausible": "original size / block size in p_info look tampered",
+    "l_info-magic": "loader info carries the UPX! magic",
+    "l_info-checksum-ok": "loader checksum is valid",
+    "first-block-is-elf-header": "first compressed block decompresses to an ELF header",
+    "no-block-chain": "no compressed block chain was found",
+}
+
+
+def _hex(value: Optional[int]) -> str:
+    return "-" if value is None else f"0x{value:x}"
+
+
+def describe_evidence(token: str) -> str:
+    """Plain-language description of an evidence token from :class:`UPXInfo`."""
+    if token.startswith("section-names:"):
+        return "UPX section names: " + ", ".join(token.split(":", 1)[1].split(","))
+    return _EVIDENCE.get(token, token)
+
+
+def _release(info: UPXInfo) -> str:
+    if info.release:
+        return f"UPX {info.release}"
+    return "unknown"
+
+
+def detection_summary(info: Optional[UPXInfo]) -> str:
+    if info is None:
+        return "No UPX packing detected."
+    ok, reason = info.unpack_support()
+    packer = f"UPX {info.release}" if info.release else "UPX"
+    verdict = "can be unpacked" if ok else f"cannot be unpacked: {reason}"
+    return (
+        f"{packer}-packed {info.container.upper()} ({info.format_name}), method {info.method_name}, "
+        f"confidence {info.confidence}%; {verdict}"
+    )
+
+
+def _table(rows: Sequence[Tuple[str, str]]) -> str:
+    return "| Field | Value |\n|---|---|\n" + "".join(f"| {key} | {value} |\n" for key, value in rows)
+
+
+def detection_markdown(info: Optional[UPXInfo], name: str = "") -> str:
+    title = f"# UPX detection{': ' + name if name else ''}\n\n"
+    if info is None:
+        return title + "No UPX structures were found in this file.\n"
+    ph = info.packheader
+    ok, reason = info.unpack_support()
+    filter_text = "-"
+    if ph is not None:
+        filter_text = filter_name(ph.filter_id) if ph.filter_id else "none"
+    rows: List[Tuple[str, str]] = [
+        ("Can be unpacked", "yes" if ok else f"no: {reason}"),
+        ("Container", info.container.upper()),
+        ("Format", info.format_name),
+        ("Packed by", _release(info)),
+        ("PackHeader version", str(info.version) if info.version else "unknown"),
+        ("Method", info.method_name),
+        ("Filter", filter_text),
+        ("Confidence", f"{info.confidence}%"),
+        ("Magic intact", "yes" if info.magic_intact else "no (wiped or modified)"),
+        ("PackHeader offset", _hex(ph.offset) if ph else "-"),
+        ("PackHeader checksum", ("valid" if ph.checksum_ok else "MISMATCH") if ph else "-"),
+        ("Compressed / uncompressed", f"{ph.c_len} / {ph.u_len} bytes" if ph else "-"),
+        ("l_info offset", _hex(info.l_info_offset)),
+        ("p_info offset", _hex(info.p_info.offset) if info.p_info else "-"),
+        ("Original file size", f"{info.p_info.filesize} bytes" if info.p_info else (f"{ph.u_file_size} bytes" if ph else "-")),
+    ]
+    evidence = "".join(f"- {describe_evidence(item)}\n" for item in info.evidence) or "- none\n"
+    return title + _table(rows) + f"\n{CONFIDENCE_LEGEND}\n\n## Evidence\n\n" + evidence
+
+
+#: Appended to the status when the filter had to be inferred from the code.
+GUESSED_FILTER = "filter guessed"
+
+
+def unpack_status(result: UnpackResult) -> str:
+    """``"complete"`` or ``"INCOMPLETE (n issues)"``, plus ``", filter guessed"`` when it was inferred."""
+    if result.complete:
+        status = "complete"
+    else:
+        count = len(result.issues)
+        status = f"INCOMPLETE ({count} issue{'s' if count != 1 else ''})"
+    return f"{status}, {GUESSED_FILTER}" if result.filter_guessed else status
+
+
+def _filter_text(result: UnpackResult) -> str:
+    text = filter_name(result.filter_id) if result.filter_id else "none"
+    if result.filter_guessed:
+        text += " - guessed from the code, the PackHeader that records it is missing"
+    return text
+
+
+def unpack_summary(result: UnpackResult, path: Optional[str] = None) -> str:
+    where = f" -> {path}" if path else ""
+    if not result.complete:
+        status = " - INCOMPLETE, see the report"
+    elif result.filter_guessed:
+        status = f" - {GUESSED_FILTER} from the code, see the report"
+    else:
+        status = ""
+    return (
+        f"Unpacked {result.container.upper()} ({len(result.data)} bytes, method {result.method_name}), "
+        f"original entry point 0x{result.oep_address:x}{where}{status}"
+    )
+
+
+def _bullets(items: Iterable[str]) -> List[str]:
+    lines = [f"- {item}" for item in items]
+    return lines or ["- none"]
+
+
+def unpack_markdown(
+    result: UnpackResult,
+    path: Optional[str] = None,
+    *,
+    name: str = "",
+    annotations: Optional[Sequence[str]] = None,
+) -> str:
+    title = f"# UPX unpack result{': ' + name if name else ''}\n"
+    lines = [
+        title,
+        "| Field | Value |",
+        "|---|---|",
+        f"| Status | {unpack_status(result)} |",
+        f"| Container | {result.container.upper()} ({result.info.format_name}) |",
+        f"| Packed by | {_release(result.info)} |",
+        f"| Output size | {len(result.data)} bytes |",
+        f"| Decompressed payload | {result.decompressed_size} bytes |",
+        f"| Method | {result.method_name} |",
+        f"| Filter | {_filter_text(result)} |",
+        f"| Original entry point (VA) | 0x{result.oep_address:x} |",
+    ]
+    if result.container == "pe":
+        lines.append(f"| Original entry point (RVA) | 0x{result.oep:x} |")
+        lines.append(f"| Image base | 0x{result.image_base:x} |")
+    layout = "same as `upx -d`" if result.reference_layout else "rebuilt section layout (new import section)"
+    if result.filter_guessed:
+        layout += "; code contents depend on the guessed filter"
+    lines.append(f"| File layout | {layout} |")
+    if result.restored:
+        lines.append(f"| Restored | {', '.join(result.restored)} |")
+    if path:
+        lines.append(f"| Written to | `{path}` |")
+    if result.sections:
+        lines.append(f"| Sections | {', '.join(result.sections)} |")
+    if annotations is not None:
+        lines.append("\n## Changes to this view\n")
+        lines.extend(_bullets(annotations))
+    if result.imports:
+        lines.append("\n## Imports\n")
+        for entry in result.imports:
+            lines.append(
+                f"- **{entry.dll}** ({len(entry.names)}): {', '.join(entry.names[:20])}"
+                + (" ..." if len(entry.names) > 20 else "")
+            )
+    lines.append("\n## Problems that affect the output\n")
+    lines.extend(_bullets(result.issues))
+    lines.append("\n## Notes\n")
+    lines.extend(_bullets(result.notes))
+    return "\n".join(lines) + "\n"

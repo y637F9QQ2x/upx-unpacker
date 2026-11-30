@@ -1,0 +1,164 @@
+"""Detection extras (release, unpackability) and the report texts."""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import replace
+
+import pytest
+
+import _elf_builder as eb
+import _pe_builder as pb
+from _samples import elf_sample, packed_pe
+from upx_unpacker.core import detect as D
+from upx_unpacker.core import report as R
+from upx_unpacker.core.results import Messages, Monitor, UnpackResult
+from upx_unpacker.core.unpack import unpack
+
+
+def test_release_names():
+    assert D.release_name("4.24") == "4.2.4" and D.release_name("5.31") == "5.3.1"
+    assert D.release_name("3.96") == "3.96" and D.release_name("10.00") == "10.0.0"
+    assert D.release_name("odd") == "odd"
+
+
+def test_release_from_pe_and_elf():
+    assert D.detect_upx(packed_pe(False, 8, 0x26).data).release == "4.2.4"  # "4.24\0" before the PackHeader
+    elf = eb.pack_elf(elf_sample(True, False).data, 8).data
+    assert D.detect_upx(elf).release == ""
+    tagged = elf + b"$Id: UPX 5.31 Copyright (C) 1996-2026 the UPX Team. $\n"
+    assert D.find_release(tagged) == "5.3.1"
+    assert D.detect_upx(packed_pe(False, 8, 0x26).data).to_dict()["release"] == "4.2.4"
+
+
+def test_unpack_support_reasons():
+    info = D.detect_upx(packed_pe(False, 8, 0x26).data)
+    assert info.unpack_support() == (True, "yes") and info.unpackable
+    assert replace(info, method=11).unpack_support() == (False, "compression method CL1B_LE32 is not supported")
+    assert replace(info, packheader=None, evidence=()).unpack_support()[1].startswith("no PackHeader")
+    macho = replace(info, is_pe=False, format=29)
+    assert macho.unpack_support() == (False, "format macho/i386 is not supported (PE and ELF only)")
+    elf_info = D.detect_upx(eb.pack_elf(elf_sample(True, False).data, 8).data)
+    assert replace(elf_info, first_block=None).unpack_support() == (False, "no compressed block chain was found")
+
+
+def test_big_endian_trailer_with_wiped_magic_is_found():
+    original = elf_sample(True, True).data
+    packed = bytearray(eb.pack_elf(original, 8, wipe_magic=True).data)
+    info = D.detect_upx(bytes(packed))
+    assert info is not None and info.big_endian and info.packheader is not None
+    assert not info.packheader.magic_ok and info.packheader.u_file_size == len(original)
+    assert unpack(bytes(packed)).data == original
+
+
+def test_newer_formats_are_named():
+    for fmt, name in ((43, "win64/arm64"), (44, "win64/arm64ec"), (45, "linux/riscv64"), (46, "cpm86/cmd")):
+        assert D.FORMAT_NAMES[fmt] == name
+    assert {43, 44} <= D.PE_FORMATS and 45 in D.UNIX_FORMATS
+
+
+def test_evidence_is_described_in_plain_words():
+    assert R.describe_evidence("section-names:UPX0,UPX1") == "UPX section names: UPX0, UPX1"
+    assert R.describe_evidence("packheader-checksum-ok") == "PackHeader checksum is valid"
+    assert R.describe_evidence("something-new") == "something-new"
+    for token in R._EVIDENCE:
+        assert R.describe_evidence(token) != token
+
+
+def test_detection_report_texts():
+    info = D.detect_upx(packed_pe(False, 8, 0x26).data)
+    summary = R.detection_summary(info)
+    assert summary.startswith("UPX 4.2.4-packed PE (win32/pe), method NRV2E_LE32") and summary.endswith("can be unpacked")
+    md = R.detection_markdown(info, "a.exe")
+    assert md.startswith("# UPX detection: a.exe") and "| Filter | 0x26 (x86 CALL/JMP (marker)) |" in md
+    assert R.CONFIDENCE_LEGEND in md
+    nope = replace(info, method=12, release="")
+    assert "cannot be unpacked: compression method CL1B_8 is not supported" in R.detection_summary(nope)
+    assert "UPX-packed" in R.detection_summary(nope)
+    assert "| Can be unpacked | no: compression method CL1B_8 is not supported |" in R.detection_markdown(nope)
+    bare = replace(info, packheader=None, evidence=("section-layout",), version=0)
+    md = R.detection_markdown(bare)
+    assert "| PackHeader offset | - |" in md and "| Filter | - |" in md and "| PackHeader version | unknown |" in md
+    assert "- section layout matches UPX" in md
+    unfiltered = D.detect_upx(packed_pe(False, 8, 0).data)
+    assert "| Filter | none |" in R.detection_markdown(unfiltered)
+
+
+def test_unpack_report_texts():
+    result = unpack(packed_pe(False, 8, 0x26).data)
+    assert R.unpack_status(result) == "complete"
+    md = R.unpack_markdown(result, "out.exe", name="in.exe", annotations=["did something"])
+    assert md.startswith("# UPX unpack result: in.exe") and "## Changes to this view\n\n- did something" in md
+    assert "| File layout | same as `upx -d` |" in md and "| Restored | imports |" in md
+    assert "| Original entry point (RVA) |" in md and "| Image base | 0x400000 |" in md
+    elf = unpack(eb.pack_elf(elf_sample(True, False).data, 8).data)
+    elf_md = R.unpack_markdown(elf)
+    assert "(RVA)" not in elf_md and "## Changes to this view" not in elf_md
+    result.add_issue("first problem")
+    result.add_issue("second problem")
+    result.add_note("just a note")
+    assert R.unpack_status(result) == "INCOMPLETE (2 issues)"
+    assert R.unpack_summary(result).endswith("INCOMPLETE, see the report")
+    md = R.unpack_markdown(replace(result, reference_layout=False))
+    assert "- first problem" in md and "- just a note" in md and "rebuilt section layout" in md
+    result.issues = ["only one"]
+    assert R.unpack_status(result) == "INCOMPLETE (1 issue)"
+
+
+def test_results_helpers():
+    seen = []
+    monitor = Monitor(None, lambda done, total: seen.append((done, total)), total=10)
+    monitor.check()
+    monitor.advance(4)
+    monitor.advance(20)
+    assert seen == [(4, 10), (24, 24)]
+
+    def broken(done, total):
+        raise RuntimeError("progress sink closed")
+
+    failing = Monitor(None, broken)
+    failing.report(1)
+    assert failing.progress is None  # a broken sink is dropped, unpacking continues
+    msgs = Messages()
+    msgs.note("n")
+    msgs.issue("i")
+    info = D.detect_upx(packed_pe(False, 8, 0x26).data)
+    result = msgs.apply(UnpackResult(b"", "pe", info, 0x10, image_base=0x400000))
+    assert result.warnings == ["n", "i"] and result.issues == ["i"] and not result.complete
+    assert result.oep_rva == 0x10 and result.oep_address == 0x400010
+    assert UnpackResult(b"", "elf", info, 0x10).oep_rva is None
+
+
+def test_trailer_parsing_uses_target_byte_order():
+    original = elf_sample(False, True).data
+    packed = bytearray(eb.pack_elf(original, 8).data)
+    found = D.find_trailer_packheader(bytes(packed))
+    assert found is not None and found[0].big_endian
+    ph = found[0]
+    expected = struct.unpack_from(">I", packed, ph.offset + 24)[0]
+    assert ph.u_file_size == expected == len(original)
+    assert struct.unpack_from(">I", packed, ph.offset + 8)[0] == ph.u_len
+
+
+@pytest.mark.parametrize("level", [0x08, 0x88])
+def test_packheader_level_flags_are_masked(level):
+    block = pb.packheader(13, 9, 8, level, 1, 2, 0x100, 0x80, 0x200, 0, 0)
+    assert D.parse_packheader(block, 0).level == 8
+
+
+def test_a_guessed_filter_is_visible_in_the_status():
+    result = unpack(packed_pe(False, 8, 0x26).data)
+    guessed = replace(result, filter_guessed=True)
+    assert R.unpack_status(guessed) == "complete, filter guessed"
+    assert R.unpack_summary(guessed).endswith(" - filter guessed from the code, see the report")
+    md = R.unpack_markdown(guessed)
+    assert "| Status | complete, filter guessed |" in md
+    assert "| Filter | 0x26 (x86 CALL/JMP (marker)) - guessed from the code, the PackHeader that records it is missing |" in md
+    assert "| File layout | same as `upx -d`; code contents depend on the guessed filter |" in md
+    # Problems still take precedence in the summary, and both show in the status.
+    guessed.issues = ["a problem"]
+    assert R.unpack_status(guessed) == "INCOMPLETE (1 issue), filter guessed"
+    assert R.unpack_summary(guessed).endswith("INCOMPLETE, see the report")
+    # Not guessed: unchanged texts.
+    assert R.unpack_status(result) == "complete" and "guessed" not in R.unpack_markdown(result)
+    assert "guessed" not in R.unpack_summary(result)

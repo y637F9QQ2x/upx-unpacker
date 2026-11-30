@@ -1,0 +1,235 @@
+"""Seeded robustness fuzzing (random.Random(42), >= 2000 iterations per parser).
+
+Every parser, decompressor and rebuilder must either return a result or raise
+a ParseError subclass for arbitrary input: no IndexError, struct.error,
+RecursionError, MemoryError, OverflowError or hangs.
+"""
+
+from __future__ import annotations
+
+import random
+import struct
+import zlib
+
+import pytest
+
+import _elf_builder as eb
+import _nrv_ref as ref
+import _pe_builder as pb
+from _samples import code_bytes
+from upx_unpacker.core import codecs, detect, elf, elf_rebuild, filters, imports, lzma_py, nrv, pe, pe_rebuild, unpack
+from upx_unpacker.core.errors import ParseError
+
+ITERATIONS = 2000
+INTERESTING = (0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x10000, 0x1000000)
+SMALL = unpack.UnpackOptions(max_output=1 << 20, max_blocks=256)
+
+
+def mutate(rng: random.Random, data: bytes, focus: tuple = ()) -> bytes:
+    buf = bytearray(data)
+    for _ in range(rng.randint(1, 4)):
+        if focus and rng.random() < 0.6:
+            lo, hi = focus
+            pos = rng.randrange(lo, max(lo + 1, min(hi, len(buf)))) if buf else 0
+        else:
+            pos = rng.randrange(len(buf)) if buf else 0
+        op = rng.randrange(7)
+        if not buf:
+            buf += bytes(rng.randrange(256) for _ in range(rng.randint(1, 16)))
+        elif op == 0:
+            buf[pos % len(buf)] ^= 1 << rng.randrange(8)
+        elif op == 1:
+            buf[pos % len(buf)] = rng.randrange(256)
+        elif op == 2:
+            del buf[rng.randrange(len(buf) + 1):]
+        elif op == 3:
+            buf[pos:pos] = bytes(rng.randrange(256) for _ in range(rng.randint(1, 8)))
+        elif op == 4 and len(buf) >= 4:
+            at = min(pos & ~3, len(buf) - 4)
+            buf[at : at + 4] = struct.pack("<I", rng.choice(INTERESTING + (rng.randrange(1 << 32), len(buf) * 2)))
+        elif op == 5:
+            del buf[pos : pos + rng.randint(1, 64)]
+        else:
+            end = min(len(buf), pos + rng.randint(1, 32))
+            buf[pos:pos] = buf[pos:end]
+    return bytes(buf)
+
+
+def safe(func, *args, **kwargs):
+    try:
+        return func(*args, **kwargs)
+    except ParseError:
+        return None
+
+
+@pytest.mark.parametrize("variant", nrv.VARIANTS)
+def test_fuzz_nrv(variant):
+    rng = random.Random(42)
+    seeds = []
+    for bits in nrv.BIT_WIDTHS:
+        for count in (5, 20, 60):
+            cmds = ref.random_commands(rng, count, variant)
+            seeds.append((bits, ref.encode(cmds, variant, bits), len(ref.expand(cmds))))
+    ok = 0
+    for _ in range(ITERATIONS):
+        bits, stream, size = rng.choice(seeds)
+        data = mutate(rng, stream) if rng.random() < 0.9 else bytes(rng.randrange(256) for _ in range(rng.randint(0, 64)))
+        dst = size if rng.random() < 0.7 else rng.randint(0, 4 * size + 16)
+        exact = rng.random() < 0.8
+        out = safe(nrv.nrv_decompress_ex, data, dst, variant, bits=rng.choice((bits, 8, 16, 32)), max_output=1 << 16, exact=exact)
+        if out is not None:
+            assert len(out[0]) <= dst and 0 <= out[1] <= len(data)
+            ok += 1
+    assert ok  # some mutations stay decodable
+
+
+def test_fuzz_lzma_and_deflate():
+    rng = random.Random(42)
+    sample = b"lzma and deflate fuzz corpus " * 40 + bytes(range(256))
+    lz = codecs.lzma_compress_upx(sample)
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    df = co.compress(sample) + co.flush()
+    for _ in range(ITERATIONS):
+        size = len(sample) if rng.random() < 0.7 else rng.randint(0, 5000)
+        out = safe(codecs.decompress, codecs.METHOD_LZMA, mutate(rng, lz), size, max_output=1 << 16)
+        assert out is None or len(out) == size
+        out = safe(codecs.decompress, codecs.METHOD_DEFLATE, mutate(rng, df), size, max_output=1 << 16)
+        assert out is None or len(out) == size
+
+
+def test_fuzz_filters():
+    rng = random.Random(42)
+    ids = sorted(filters.SUPPORTED_FILTERS)
+    for _ in range(ITERATIONS):
+        data = code_bytes(rng.randrange(1 << 30), rng.randint(0, 300), call_ratio=rng.random() * 0.5)
+        data = mutate(rng, data) if data and rng.random() < 0.5 else data
+        fid = rng.choice(ids)
+        start = rng.choice((0, rng.randrange(1 << 32), 0x1000))
+        marker = rng.choice((None, rng.randrange(256)))
+        out = safe(filters.cto_filter_undo, data, fid, start, marker)
+        # Only the MRU filters can reject a corrupt buffer (an out-of-range cache index).
+        assert (out is None and filters.filter_kind(fid) == "ctojr") or len(out) == len(data)
+        res = safe(filters.cto_filter_apply, data, fid, start)
+        if res is not None:
+            marker = res.cto8 if filters.uses_marker(fid) else None
+            assert filters.cto_filter_undo(res.data, fid, start, marker) == data
+
+
+def test_fuzz_packheader_and_detect_raw():
+    rng = random.Random(42)
+    base = pb.packheader(13, 9, 8, 8, 1, 2, 0x1000, 0x800, 0x2000, 0x26, 1)
+    for _ in range(ITERATIONS):
+        blob = mutate(rng, b"\x00" * rng.randint(0, 40) + base + b"\x00" * rng.randint(0, 40))
+        for offset in range(0, min(len(blob), 48), 7):
+            safe(detect.parse_packheader, blob, offset, require_magic=rng.random() < 0.5)
+        info = detect.detect_upx(blob)
+        assert info is None or isinstance(info, detect.UPXInfo)
+        safe(detect.parse_b_info, blob, rng.randrange(len(blob) + 1), rng.random() < 0.5)
+
+
+@pytest.fixture(scope="module")
+def small_pe_pair():
+    built = pb.build_pe(
+        [(".text", code_bytes(5, 700), pb.CODE), (".data", b"fuzz data" * 20, pb.DATA)],
+        8,
+        imports=[("KERNEL32.dll", ["Sleep", 4]), ("USER32.dll", ["MessageBoxA"])],
+    )
+    return built, pb.pack_pe(built.data, 2, 0x26)
+
+
+@pytest.fixture(scope="module")
+def small_elf_pair():
+    built = eb.build_elf([(code_bytes(6, 600), eb.PF_R | eb.PF_X), (b"elf fuzz" * 30, eb.PF_R | eb.PF_W)], 4, gap=0x40)
+    return built, eb.pack_elf(built.data, 2, filter_id=0x49, blocksize=0x200)
+
+
+def test_fuzz_unpack_pe(small_pe_pair):
+    rng = random.Random(42)
+    built, packed = small_pe_pair
+    ph_off = packed.packheader_offset
+    focus_regions = [(ph_off, ph_off + 32), (ph_off + 32, ph_off + 96), (0, 0x200)]
+    successes = 0
+    for _ in range(ITERATIONS):
+        data = mutate(rng, packed.data, rng.choice(focus_regions))
+        info = detect.detect_upx(data)
+        if info is None:
+            continue
+        result = safe(unpack.unpack, data, SMALL, info=info)
+        if result is not None:
+            successes += 1
+            assert isinstance(result.data, bytes) and result.container == "pe"
+    assert successes
+
+
+def test_fuzz_unpack_elf(small_elf_pair):
+    rng = random.Random(42)
+    built, packed = small_elf_pair
+    focus_regions = [(packed.l_info_offset, packed.l_info_offset + 80), (len(packed.data) - 60, len(packed.data))]
+    successes = 0
+    for _ in range(ITERATIONS):
+        data = mutate(rng, packed.data, rng.choice(focus_regions))
+        info = detect.detect_upx(data)
+        if info is None:
+            continue
+        result = safe(unpack.unpack, data, SMALL, info=info)
+        if result is not None:
+            successes += 1
+            assert isinstance(result.data, bytes)
+    assert successes
+
+
+def test_fuzz_pure_python_lzma():
+    rng = random.Random(42)
+    sample = b"pure python lzma fuzz " * 30 + bytes(range(64))
+    stream = codecs.lzma_compress_upx(sample, lc=3, lp=0, pb=2)[2:]
+    for _ in range(ITERATIONS // 4):
+        data = mutate(rng, stream)
+        out = safe(lzma_py.lzma1_decompress, data, len(sample), rng.choice((3, 8)), rng.choice((0, 2)), 2)
+        assert out is None or len(out) <= len(sample)
+
+
+def test_fuzz_upx_imports():
+    rng = random.Random(42)
+    entries = [imports.ImportEntry("a.dll", ["f", "#3", "gggg"], 0x10), imports.ImportEntry("b.dll", ["h"], 0x20)]
+    blob = imports.build_upx_imports(entries, dll_refs={"a.dll": 0x70, "b.dll": 0x78})
+    blob = blob.ljust(0x70, b"\x00") + b"a.dll\x00\x00\x00b.dll\x00"
+    inline = imports.build_upx_imports(entries, inline_dll_names=True)
+    for _ in range(ITERATIONS):
+        out = safe(imports.parse_upx_imports, mutate(rng, blob), max_dlls=16, max_imports=64)
+        assert out is None or all(isinstance(e.dll, str) for e in out)
+        safe(imports.parse_upx_imports, mutate(rng, inline), inline_dll_names=True)
+        safe(imports.parse_upx_imports, mutate(rng, blob), dll_name_resolver=lambda ref: "x.dll")
+
+
+def test_fuzz_pe_parser_and_rebuild(small_pe_pair):
+    rng = random.Random(42)
+    built, packed = small_pe_pair
+    for _ in range(ITERATIONS):
+        data = mutate(rng, built.data if rng.random() < 0.5 else packed.data, (0, 0x200))
+        img = safe(pe.parse_pe, data)
+        if img is not None:
+            img.rva_to_offset(rng.randrange(1 << 20))
+            safe(img.read_rva, rng.randrange(1 << 16), rng.randrange(64))
+            safe(img.read_cstring_rva, rng.randrange(1 << 16))
+            specs = [
+                pe_rebuild.SectionSpec(".s", rng.choice((0x1000, rng.randrange(1 << 16))), bytes(rng.randrange(64)), rng.randrange(0x3000))
+                for _ in range(rng.randint(0, 3))
+            ]
+            entries = [imports.ImportEntry("k.dll", ["f"], rng.choice((0, 0x1000, rng.randrange(1 << 32))))] if rng.random() < 0.5 else []
+            out = safe(pe_rebuild.rebuild_pe, data, specs, rng.randrange(1 << 16), entries)
+            if out is not None:
+                assert pe.parse_pe(out).number_of_sections == len(specs) + (1 if entries else 0)
+
+
+def test_fuzz_elf_parser_and_rebuild(small_elf_pair):
+    rng = random.Random(42)
+    built, packed = small_elf_pair
+    for _ in range(ITERATIONS):
+        data = mutate(rng, built.data, (0, 0x80))
+        header = safe(elf.parse_elf_header, data)
+        if header is not None:
+            safe(elf.parse_program_headers, data, header)
+        out = safe(elf_rebuild.rebuild_elf, packed.data, data, rng.choice((None, rng.randrange(1 << 32))),
+                   file_size=rng.choice((None, len(built.data), rng.randrange(1, 1 << 16))), max_size=1 << 20)
+        if out is not None:
+            elf.parse_elf_header(out)

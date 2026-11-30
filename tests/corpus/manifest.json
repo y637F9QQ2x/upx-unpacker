@@ -1,0 +1,608 @@
+{
+ "about": "Real UPX output used to validate the unpacker. The original programs were generated from the sources described in tools/ (synthetic code, no third-party content) and packed with the official UPX release binaries 3.96, 4.2.4 and 5.3.1. expected_sha256 is the SHA-256 of the reference output of 'upx -d' from the same release, after zeroing the fields listed in 'normalize' in both files (see tests/_corpus.py): the PE checksum, which this plugin recomputes; for UPX 4.2.4 the debug directory entry, which that release clears; and for UPX 3.96 also SizeOfHeaders (3.96 writes 0x1000) and, for EXE files, the base-relocation directory entry and .reloc contents, which 3.96 leaves empty while this plugin restores them as in the original file. Samples are stored xz-compressed.",
+ "samples": [
+  {
+   "name": "amd64_exec__5.3.1__nrv2d",
+   "file": "samples/amd64_exec__5.3.1__nrv2d.xz",
+   "original": "amd64_exec",
+   "upx": "5.3.1",
+   "options": "--nrv2d -1",
+   "container": "elf",
+   "format": "linux/amd64",
+   "packed_sha256": "dff0ef57b7a3f8bdc669bfc9e4ecdb21c39eb5c3010c9a573e8ef0842935a881",
+   "normalize": [],
+   "expected_sha256": "c42afbefd7d113ec147c679f7ba7e9b885f15af79fcf7c120ca309a5fb277db8",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "amd64_exec__4.2.4__lzma",
+   "file": "samples/amd64_exec__4.2.4__lzma.xz",
+   "original": "amd64_exec",
+   "upx": "4.2.4",
+   "options": "--lzma",
+   "container": "elf",
+   "format": "linux/amd64",
+   "packed_sha256": "dc1370beebee221601d93e33dbfe37bbfdd4230fa1375f3d8af401030c5c9946",
+   "normalize": [],
+   "expected_sha256": "c42afbefd7d113ec147c679f7ba7e9b885f15af79fcf7c120ca309a5fb277db8",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "amd64_exec__3.96__def",
+   "file": "samples/amd64_exec__3.96__def.xz",
+   "original": "amd64_exec",
+   "upx": "3.96",
+   "options": "",
+   "container": "elf",
+   "format": "linux/amd64",
+   "packed_sha256": "d8b1b0e0cb3575f46129eebcfb23fd3885e95cd29e0653e7830c4ec4436ffe12",
+   "normalize": [],
+   "expected_sha256": "c42afbefd7d113ec147c679f7ba7e9b885f15af79fcf7c120ca309a5fb277db8",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "amd64_pie__5.3.1__def",
+   "file": "samples/amd64_pie__5.3.1__def.xz",
+   "original": "amd64_pie",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "elf",
+   "format": "linux/amd64",
+   "packed_sha256": "8e6bc285ca89c7f3b538460968e70e2b434096412ea91e2fe8fc87ab4c61ed03",
+   "normalize": [],
+   "expected_sha256": "03ff19efce447e702dc7c59b24d8412577c9332bee5d198fc75fcf73dd8895d8",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "amd64_nosep__4.2.4__nrv2b",
+   "file": "samples/amd64_nosep__4.2.4__nrv2b.xz",
+   "original": "amd64_nosep",
+   "upx": "4.2.4",
+   "options": "--nrv2b -9",
+   "container": "elf",
+   "format": "linux/amd64",
+   "packed_sha256": "2725323257949b4d67cef48165b53c99146f5588712ce572ef930934a44bfa37",
+   "normalize": [],
+   "expected_sha256": "7c4c171815789d562c6894d82a502eaa4dbf813cd1c9acf658539acd5723dbde",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "amd64_lib.so__5.3.1__def",
+   "file": "samples/amd64_lib.so__5.3.1__def.xz",
+   "original": "amd64_lib.so",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "elf",
+   "format": "linux/amd64",
+   "packed_sha256": "9eaf971ad37df232d1157863cd6537ce120b6d7322169690e6234acaa9980510",
+   "normalize": [],
+   "expected_sha256": "2935ab7314349596661c7d3b49753d74bf292fce722c3eb7a09ab6cec8d80f18",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "i386_exec__5.3.1__def",
+   "file": "samples/i386_exec__5.3.1__def.xz",
+   "original": "i386_exec",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "elf",
+   "format": "linux/elf386",
+   "packed_sha256": "a5d52fe3225986b919523af85d791b13c896cd7e21acab2f7db3af0289166302",
+   "normalize": [],
+   "expected_sha256": "815211db2dd26ff6dc193d2e9775f0fe116143f9d071bf995b759b2a16bb0e46",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "i386_exec__4.2.4__nrv2d",
+   "file": "samples/i386_exec__4.2.4__nrv2d.xz",
+   "original": "i386_exec",
+   "upx": "4.2.4",
+   "options": "--nrv2d -1",
+   "container": "elf",
+   "format": "linux/elf386",
+   "packed_sha256": "45a975c9eaf1dce1d5e6051e416ccc22ce8d4705c8d37246235291b42b17cc01",
+   "normalize": [],
+   "expected_sha256": "815211db2dd26ff6dc193d2e9775f0fe116143f9d071bf995b759b2a16bb0e46",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "i386_exec__5.3.1__lclp",
+   "file": "samples/i386_exec__5.3.1__lclp.xz",
+   "original": "i386_exec",
+   "upx": "5.3.1",
+   "options": "--lzma --crp-lzma-lc=6 --crp-lzma-lp=1",
+   "container": "elf",
+   "format": "linux/elf386",
+   "packed_sha256": "74d31633a333855eb1982968789d32dd5c455a768c60d26333ed3a2dc9fd79c0",
+   "normalize": [],
+   "expected_sha256": "815211db2dd26ff6dc193d2e9775f0fe116143f9d071bf995b759b2a16bb0e46",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "i386_lib.so__4.2.4__def",
+   "file": "samples/i386_lib.so__4.2.4__def.xz",
+   "original": "i386_lib.so",
+   "upx": "4.2.4",
+   "options": "",
+   "container": "elf",
+   "format": "linux/elf386",
+   "packed_sha256": "aff89c652615f673f3727381b25fee1331f2799d3d486698146aa9b5e9b39786",
+   "normalize": [],
+   "expected_sha256": "e0813a91ad352394b2614834d67b60f8cf9ada625e2d7ae2ec2a32c058d047d0",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "arm_exec__5.3.1__def",
+   "file": "samples/arm_exec__5.3.1__def.xz",
+   "original": "arm_exec",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "elf",
+   "format": "linux/arm",
+   "packed_sha256": "5d42e5599e5489212e260e698a68696a86732aeab2596ab13dc832c9da474696",
+   "normalize": [],
+   "expected_sha256": "044343048cdbc3f3b2109a736fcf9ad7f76c6f56292710eccb9b63bc47a1cd9d",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "armeb_exec__5.3.1__f51",
+   "file": "samples/armeb_exec__5.3.1__f51.xz",
+   "original": "armeb_exec",
+   "upx": "5.3.1",
+   "options": "--filter=0x51",
+   "container": "elf",
+   "format": "linux/armeb",
+   "packed_sha256": "1bbddf9c97e63925fa05d8ea4ec490009defaa2d424575f8310c15ae2a93cf85",
+   "normalize": [],
+   "expected_sha256": "0d2d9d1a804066ff3ef3b868e17ea7b21b4f89246854aa47f93e75fd5657a375",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "arm64_exec__5.3.1__nrv2d",
+   "file": "samples/arm64_exec__5.3.1__nrv2d.xz",
+   "original": "arm64_exec",
+   "upx": "5.3.1",
+   "options": "--nrv2d -1",
+   "container": "elf",
+   "format": "linux/arm64",
+   "packed_sha256": "8422c64665291b88e467531b16879ea045fab59aa00477dfd906e2d6c7e53541",
+   "normalize": [],
+   "expected_sha256": "1e3516dffd6e376ac42e4d78b4b32d501928edcbe1db6eae12bdcce3fe4d9711",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "arm64_exec__5.3.1__f53",
+   "file": "samples/arm64_exec__5.3.1__f53.xz",
+   "original": "arm64_exec",
+   "upx": "5.3.1",
+   "options": "--filter=0x53",
+   "container": "elf",
+   "format": "linux/arm64",
+   "packed_sha256": "88b6fbdf60fbe1f526d19e1d1c0e6c099ab69a37bbb2fd64dc31159bed21146a",
+   "normalize": [],
+   "expected_sha256": "1e3516dffd6e376ac42e4d78b4b32d501928edcbe1db6eae12bdcce3fe4d9711",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "ppc32_exec__5.3.1__fd0",
+   "file": "samples/ppc32_exec__5.3.1__fd0.xz",
+   "original": "ppc32_exec",
+   "upx": "5.3.1",
+   "options": "--filter=0xd0",
+   "container": "elf",
+   "format": "linux/ppc32",
+   "packed_sha256": "d4cce374a744bc9bfa50f74a0147d58e8b4173c13db7134506ef987d2833172f",
+   "normalize": [],
+   "expected_sha256": "b048e8aa83225564b4ff11004146e74dbe92b9cb9feb10f9ae22233c288d1e1a",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "ppc64_exec__4.2.4__brute",
+   "file": "samples/ppc64_exec__4.2.4__brute.xz",
+   "original": "ppc64_exec",
+   "upx": "4.2.4",
+   "options": "--brute",
+   "container": "elf",
+   "format": "linux/ppc64",
+   "packed_sha256": "3f98cf95da9b5fe0c519e92af2c50864a8b17695d834dfe1353a0d175a633a38",
+   "normalize": [],
+   "expected_sha256": "146ef1f33ee140275b7a259e9bfa744a57374dd880e73e3a1fbdbf371527b3d6",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "ppc64le_exec__5.3.1__fd0",
+   "file": "samples/ppc64le_exec__5.3.1__fd0.xz",
+   "original": "ppc64le_exec",
+   "upx": "5.3.1",
+   "options": "--filter=0xd0",
+   "container": "elf",
+   "format": "linux/ppc64le",
+   "packed_sha256": "36be4cdae3fdaaa7163c9955c82a2258650e7dc08a9a1f727dacc0865fcba7d8",
+   "normalize": [],
+   "expected_sha256": "489ab3977a4bf785f9715bfc0cb84906889d077ca38461d3f8bfbccc7889e066",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "mips_exec__5.3.1__lzma",
+   "file": "samples/mips_exec__5.3.1__lzma.xz",
+   "original": "mips_exec",
+   "upx": "5.3.1",
+   "options": "--lzma",
+   "container": "elf",
+   "format": "linux/mips",
+   "packed_sha256": "b0928d734ff01deb2058d2825d469e33cf9c595bf4abbc4c1417a0bc58782d0a",
+   "normalize": [],
+   "expected_sha256": "d1602633c6be5400812547343e88484e54a04677df427720268e9fb2e7eee2cb",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "mipsel_exec__3.96__def",
+   "file": "samples/mipsel_exec__3.96__def.xz",
+   "original": "mipsel_exec",
+   "upx": "3.96",
+   "options": "",
+   "container": "elf",
+   "format": "linux/mipsel",
+   "packed_sha256": "cc3433f523c96a0895bad463ea8042915260b806d724f467db42310435145489",
+   "normalize": [],
+   "expected_sha256": "5e95980613d5862395621a4cdc18ab8991a53c14216b2eeec8ec13b0b69c87eb",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "riscv64_exec__5.3.1__f55",
+   "file": "samples/riscv64_exec__5.3.1__f55.xz",
+   "original": "riscv64_exec",
+   "upx": "5.3.1",
+   "options": "--filter=0x55",
+   "container": "elf",
+   "format": "linux/riscv64",
+   "packed_sha256": "6436eabcaac8ed6858a5cf31653e7d6b02db521fedcf6e540882fc9a4e8ba5f7",
+   "normalize": [],
+   "expected_sha256": "d58c773ce20a68054cb6948694e59d8112a424b093167bfe18ac69e552ab6a4b",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__def",
+   "file": "samples/w32_exe.exe__5.3.1__def.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "fb8b94ce9cd7546c24183ef866287d2ddeed072120a1faa7f4a275071865f3b6",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "2eed9b81d954ca1128a25bddc07b9bf79bd627d30e54c5d7acf26e2758d2e738",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__exact",
+   "file": "samples/w32_exe.exe__5.3.1__exact.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "--exact",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "4a3f82fe968f12024a63fc2e7dc860ae0e2330f5dd333ef9b1b28d983270a317",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "675d34dc955e35fa39dad69f4377bc23108dde1b983b84bf1c166da609b23dc7",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "w32_exe.exe__4.2.4__lzma",
+   "file": "samples/w32_exe.exe__4.2.4__lzma.xz",
+   "original": "w32_exe.exe",
+   "upx": "4.2.4",
+   "options": "--lzma",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "5f0652ad4be09492a3571d88f4f81f48cc6345c6ce1a54a45beac1993e6ed514",
+   "normalize": [
+    "checksum",
+    "debug-directory"
+   ],
+   "expected_sha256": "7e61ddbbf94296abced4fd58c8f3285c1317c1bbfbd1125549d02fa5cea7fed2",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__f14",
+   "file": "samples/w32_exe.exe__5.3.1__f14.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "--filter=0x14",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "55b8843cfcce463b24c5bc71189651ac9b42a6fc9ee8ce4c63702f5a2cdbd193",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "2eed9b81d954ca1128a25bddc07b9bf79bd627d30e54c5d7acf26e2758d2e738",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__f46",
+   "file": "samples/w32_exe.exe__5.3.1__f46.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "--filter=0x46",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "e5e393f3282894702a431afc89273e2d611abf0230e681497e0b5ccbb22a4eb4",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "2eed9b81d954ca1128a25bddc07b9bf79bd627d30e54c5d7acf26e2758d2e738",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__icons1",
+   "file": "samples/w32_exe.exe__5.3.1__icons1.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "--compress-icons=1",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "85f92cac9990977427997577c4b40a1d1f6c64d8981ab2685dbccbac2e805d26",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "2eed9b81d954ca1128a25bddc07b9bf79bd627d30e54c5d7acf26e2758d2e738",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_dll.dll__5.3.1__def",
+   "file": "samples/w32_dll.dll__5.3.1__def.xz",
+   "original": "w32_dll.dll",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "1371d9020926a2defcd9d289225043b6f258c21afdc04687b6ffedb3c9128f23",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "e2c070979d4fb35554ef7ff5024f983322aaff9692ae262ad085fd6a6f599233",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_fwd.dll__5.3.1__def",
+   "file": "samples/w32_fwd.dll__5.3.1__def.xz",
+   "original": "w32_fwd.dll",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "e0e574c82a8198e33a6b175b08c1db653d196be3c3c21a29090fc27cd7293291",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "07cb0599684378e4fdaff51541b97b0dfe593ed4d610b4d8a26d271a83c75e6b",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_fixed.exe__4.2.4__def",
+   "file": "samples/w32_fixed.exe__4.2.4__def.xz",
+   "original": "w32_fixed.exe",
+   "upx": "4.2.4",
+   "options": "",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "04fb44182a3aa6e3d5af66f0fbb4f98f44ff5b4990b73c0bbafcd0e611e22329",
+   "normalize": [
+    "checksum",
+    "debug-directory"
+   ],
+   "expected_sha256": "2237ff2d657789ed96216d5c80169507821b5166669a8ad0fbcfc1a233e25d6d",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_ovl.exe__5.3.1__def",
+   "file": "samples/w32_ovl.exe__5.3.1__def.xz",
+   "original": "w32_ovl.exe",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "b551f23e8a3539baee40bf53fafdbdba3f1b03547b5ebf1a0280d1b14d4570e2",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "322ef924272b44cc6dca214eed68f2008cff79bf2201117a432ff52290fdc76f",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w64_exe.exe__5.3.1__def",
+   "file": "samples/w64_exe.exe__5.3.1__def.xz",
+   "original": "w64_exe.exe",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "pe",
+   "format": "win64/pe",
+   "packed_sha256": "2ef9ef57948abdb3291876b684ad0a1b0b819b71f93c15dacb08fafedcbb767d",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "31e4908d6aed3071fa6acbaf0b21c7bfdd4a9bc5dac707dddcea248107ef5bb9",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w64_exe.exe__5.3.1__exact",
+   "file": "samples/w64_exe.exe__5.3.1__exact.xz",
+   "original": "w64_exe.exe",
+   "upx": "5.3.1",
+   "options": "--exact",
+   "container": "pe",
+   "format": "win64/pe",
+   "packed_sha256": "6bd1edf2b20b271516f26601d57e92c20f495ebd83173ff399a7ee63dfbc8a81",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "493f26bdc8da9038afd38c4e52c138f11bf45bfdb30ea332535ff78326d39d59",
+   "reference": "upx -d output, identical to the original file"
+  },
+  {
+   "name": "w64_dll.dll__4.2.4__nrv2d",
+   "file": "samples/w64_dll.dll__4.2.4__nrv2d.xz",
+   "original": "w64_dll.dll",
+   "upx": "4.2.4",
+   "options": "--nrv2d -1",
+   "container": "pe",
+   "format": "win64/pe",
+   "packed_sha256": "bc9895f569e64d2a3142fbcca85d62133f4e76c3b9221fd7a22bd0b70b9eddb6",
+   "normalize": [
+    "checksum",
+    "debug-directory"
+   ],
+   "expected_sha256": "2b17453fa86cb3e4e803815b5afd8d21399861eaff7bab377b70601510d4545f",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w64_dll.dll__5.3.1__icons2",
+   "file": "samples/w64_dll.dll__5.3.1__icons2.xz",
+   "original": "w64_dll.dll",
+   "upx": "5.3.1",
+   "options": "--compress-icons=2",
+   "container": "pe",
+   "format": "win64/pe",
+   "packed_sha256": "8cebe2396431d19e49bfa1218b0e3b48bf10a13127439a3e9bfcdb24b882ac9d",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "7213353ff04b838519954d2ada02d81bc5a663e33957844dad3a2a57cf66eee1",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "warm64_exe.exe__5.3.1__def",
+   "file": "samples/warm64_exe.exe__5.3.1__def.xz",
+   "original": "warm64_exe.exe",
+   "upx": "5.3.1",
+   "options": "",
+   "container": "pe",
+   "format": "win64/arm64",
+   "packed_sha256": "facc9ae3b42aae0484b1211631c6a5db735c688ffc0f11aad550611becc685d8",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "e5a84911b9120361f0b51f7ae1df46331a6297a588ae5663810f3285f91d5447",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_exe.exe__3.96__def",
+   "file": "samples/w32_exe.exe__3.96__def.xz",
+   "original": "w32_exe.exe",
+   "upx": "3.96",
+   "options": "",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "b4694c553be8b0f94cfaca55c066f09b1a09c1012a44f387dc44280bc642954b",
+   "normalize": [
+    "checksum",
+    "size-of-headers",
+    "reloc-directory",
+    "debug-directory",
+    "reloc-data"
+   ],
+   "expected_sha256": "dc292316baef11b8dd980ea8839e6eab1516074dcd049eb27552ad6bb48e0557",
+   "reference": "upx -d output; UPX 3.96 sets SizeOfHeaders to 0x1000, clears the debug directory and leaves the base relocations (directory entry and .reloc contents) empty"
+  },
+  {
+   "name": "w64_exe.exe__3.96__lzma",
+   "file": "samples/w64_exe.exe__3.96__lzma.xz",
+   "original": "w64_exe.exe",
+   "upx": "3.96",
+   "options": "--lzma",
+   "container": "pe",
+   "format": "win64/pe",
+   "packed_sha256": "44633b6401e9fdb68a8b6e1a62a307b9b72df7e960839306a2b361280b8270fa",
+   "normalize": [
+    "checksum",
+    "size-of-headers",
+    "reloc-directory",
+    "debug-directory",
+    "reloc-data"
+   ],
+   "expected_sha256": "bdcef2cf77e9afed1c35adb4170b5fbb9c516bbec2e694a2bbeeec085348d605",
+   "reference": "upx -d output; UPX 3.96 sets SizeOfHeaders to 0x1000, clears the debug directory and leaves the base relocations (directory entry and .reloc contents) empty"
+  },
+  {
+   "name": "w32_dll.dll__3.96__def",
+   "file": "samples/w32_dll.dll__3.96__def.xz",
+   "original": "w32_dll.dll",
+   "upx": "3.96",
+   "options": "",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "becc2b64688bd10a5d412303f1e79fe360562a5f01bed924ab67ceacec591b8a",
+   "normalize": [
+    "checksum",
+    "size-of-headers",
+    "debug-directory"
+   ],
+   "expected_sha256": "9afae9ec8c1acec9eb7e83543d5073357e7ec8238d17931c43b14b3031efd65e",
+   "reference": "upx -d output; UPX 3.96 sets SizeOfHeaders to 0x1000, clears the debug directory"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__f11",
+   "file": "samples/w32_exe.exe__5.3.1__f11.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "--filter=0x11",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "37bece72cf7f5c4ea612ff0afa132601d1f60ecd378deb6ef586288308ac29e7",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "2eed9b81d954ca1128a25bddc07b9bf79bd627d30e54c5d7acf26e2758d2e738",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__f12",
+   "file": "samples/w32_exe.exe__5.3.1__f12.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "--filter=0x12",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "661d329f5b3411804bb9184450853f0f9d92fdc5181fa2ed90c7a68c44d8c6a3",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "2eed9b81d954ca1128a25bddc07b9bf79bd627d30e54c5d7acf26e2758d2e738",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_exe.exe__5.3.1__f25",
+   "file": "samples/w32_exe.exe__5.3.1__f25.xz",
+   "original": "w32_exe.exe",
+   "upx": "5.3.1",
+   "options": "--filter=0x25",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "030e08cf12d6abd387dd479c00d17c87d76c8a4e40323ca026dbf40a39b86632",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "2eed9b81d954ca1128a25bddc07b9bf79bd627d30e54c5d7acf26e2758d2e738",
+   "reference": "upx -d output"
+  },
+  {
+   "name": "w32_dll.dll__5.3.1__brute",
+   "file": "samples/w32_dll.dll__5.3.1__brute.xz",
+   "original": "w32_dll.dll",
+   "upx": "5.3.1",
+   "options": "--brute",
+   "container": "pe",
+   "format": "win32/pe",
+   "packed_sha256": "19b7d578a5cc547718e95cb8ae3ed01611aa2f5a00a55cc0f509093a2c4de1f5",
+   "normalize": [
+    "checksum"
+   ],
+   "expected_sha256": "e2c070979d4fb35554ef7ff5024f983322aaff9692ae262ad085fd6a6f599233",
+   "reference": "upx -d output"
+  }
+ ]
+}

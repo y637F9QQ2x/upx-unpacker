@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["upx_unpacker"]
+branch = true
+
+[tool.coverage.report]
+include = ["upx_unpacker/core/*"]
+fail_under = 90
+show_missing = true
