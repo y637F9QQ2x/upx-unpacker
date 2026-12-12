@@ -1,5 +1,6 @@
 #!/bin/bash
-# Rebuild the corpus in tests/corpus from scratch (documentation of its provenance).
+# Build the opt-in real-UPX corpus described by tests/corpus/manifest.json (documentation of its
+# provenance; the packed files are not distributed with the repository, see ../PROVENANCE.md).
 #
 # Requirements (Ubuntu): gcc with -m32 multilib, aarch64-linux-gnu-gcc, powerpc64-linux-gnu-gcc,
 # clang + lld (llvm-windres, llvm-dlltool) and the official UPX release binaries
@@ -256,7 +257,7 @@ pack warm64_exe.exe 5.3.1 def
 pack w32_exe.exe 3.96 def
 pack w64_exe.exe 3.96 lzma --lzma
 pack w32_dll.dll 3.96 def
-# single-opcode i386 filters (CALL only / JMP only), recovered from the loader code without a PackHeader
+# single-opcode i386 filters (CALL only / JMP only)
 pack w32_exe.exe 5.3.1 f11 --filter=0x11
 pack w32_exe.exe 5.3.1 f12 --filter=0x12
 pack w32_exe.exe 5.3.1 f25 --filter=0x25

@@ -1,15 +1,19 @@
 # UPX Unpacker
 
-Detects and unpacks UPX-packed PE and ELF files inside Binary Ninja. The
-unpacker is an independent pure-Python implementation of the UPX container
-format: no external tools, native code or network access. It restores the
-file the way `upx -d` does, and it has been checked against real UPX output.
+Detects and unpacks UPX-packed PE and ELF files inside Binary Ninja. It is a
+small, independent Python re-implementation of what `upx -d` does for these
+formats: no external tools, native code or network access. UPX itself stays
+the authoritative unpacker; this plugin aims to give the same result without
+leaving Binary Ninja, and its output has been compared with real UPX output.
 
 ## What you get
 
-- **The same file as `upx -d`.** The test corpus (`tests/corpus`) holds 42
-  files packed by the official UPX 3.96, 4.2.4 and 5.3.1 releases. For each
-  one the output is compared with `upx -d` output from the same release.
+- **The same file as `upx -d`.** During development the output was compared
+  with `upx -d` output for 42 files packed by the official UPX 3.96, 4.2.4
+  and 5.3.1 releases (x86, x64, ARM, ARM64, PowerPC, MIPS and RISC-V; each
+  file against `upx -d` of the release that packed it). Those files are not
+  shipped with the plugin, because they contain UPX's own loader code (see
+  *Development*), but the comparison can be re-run as an opt-in test.
   - ELF output is byte-identical (and identical to the original file).
   - PE output matches the `upx -d` of UPX 5.3.1 byte for byte, apart from the
     PE checksum, which the plugin recomputes (`upx -d` leaves it at 0).
@@ -20,17 +24,14 @@ file the way `upx -d` does, and it has been checked against real UPX output.
     - UPX 4.2.4 clears the debug directory entry;
     - UPX 3.96 clears it too, writes `SizeOfHeaders` 0x1000 instead of the
       original value, and for EXE files leaves the base relocations empty
-      (a zero directory entry and a zeroed `.reloc` section). On the corpus
-      files its `upx -d` output differs from the plugin's in 636 bytes
-      (`w32_exe.exe`), 36 bytes (`w64_exe.exe`, `--lzma`) and 5 bytes
-      (`w32_dll.dll`).
+      (a zero directory entry and a zeroed `.reloc` section).
 
     The corpus manifest lists these fields per sample (`normalize`); the
-    tests compare the output with them zeroed, and check that the output for
-    the older files equals UPX 5.3.1's `upx -d` output.
+    comparison zeroes them, and checks that the output for the older files
+    equals UPX 5.3.1's `upx -d` output.
   - `--exact` PE files come back as the original file.
-- **Detection** of PE (PE32 / PE32+, x86, x64, ARM64, ARM) and ELF
-  (32/64-bit, little and big endian) files:
+- **Detection** of PE (PE32 / PE32+: x86, x64 and ARM64) and ELF (32/64-bit,
+  little and big endian) files:
   - the `UPX!` PackHeader, validated by its checksum;
   - the ELF `l_info` / `p_info` / `b_info` block chain and the trailing
     PackHeader, with the big-endian field order of the big-endian formats;
@@ -47,10 +48,10 @@ file the way `upx -d` does, and it has been checked against real UPX output.
   LZMA streams with `lc + lp > 4`, which the standard-library decoder
   refuses, use a built-in decoder. Every decoder bounds its output and
   rejects corrupt or truncated input.
-- **Branch filters**, undone exactly as UPX defines them:
+- **Branch filters**, undone so that the branch targets match `upx -d`:
   - x86 / x64: `0x11`-`0x19` (absolute CALL/JMP), `0x24`-`0x26`, `0x36`,
-    `0x46` (marker CALL/JMP), `0x49` (CALL/JMP plus 6-byte Jcc, the default
-    for x86 and x64), `0x80`-`0x87` (MRU variants);
+    `0x46` (marker CALL/JMP), `0x49` (CALL/JMP plus 6-byte Jcc), `0x80`-`0x87`
+    (MRU variants);
   - ARM `0x50` / `0x51` (BL, little / big endian), ARM64 `0x52` / `0x53`,
     PowerPC `0xd0` and RISC-V `0x55`.
 - **PE restoration**:
@@ -74,10 +75,9 @@ file the way `upx -d` does, and it has been checked against real UPX output.
 - **Damaged input is recovered where possible**:
   - payload sizes in the PackHeader that are wrong;
   - no PackHeader at all: the payload, the filter and the `--exact` layout
-    are found by probing. The filter is read from the loader code where
-    possible (whether its loop converts CALL, JMP or both, and the marker
-    byte) and checked against the call targets; the report then says
-    `complete, filter guessed`;
+    are found by probing. The filter is inferred from the call and jump
+    targets alone, so the report then says `complete, filter guessed` (see
+    *Limitations*);
   - zeroed or inflated `p_info` values and zeroed block methods;
   - a PE import table that is damaged part-way: the DLLs before the damage
     are restored and the report says where it stopped.
@@ -85,25 +85,40 @@ file the way `upx -d` does, and it has been checked against real UPX output.
   A mismatch is listed in the report, or refused when you enable
   *Verify Checksums*.
 
+## Installation
+
+- **Extension Manager:** `Plugins > Manage Extensions`, search for
+  `UPX Unpacker` and install it (once it is listed there).
+- **Manually:** clone or unpack this repository into the Binary Ninja user
+  plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+  ```
+  git clone https://github.com/y637F9QQ2x/upx-unpacker
+  ```
+
+Requires Binary Ninja build 10601 or newer with Python 3. There are no Python
+dependencies outside the standard library.
+
 ## Usage
 
-The commands are in the Plugins menu and the command palette under
-**UPX Unpacker**:
+The commands are in the **Plugins > UPX Unpacker** menu and in the command
+palette:
 
 | Command | What it does | Changes the open view? |
 |---|---|---|
-| `Detect UPX` | Reports the format, UPX release, method, filter and confidence, and whether the file can be unpacked, with the evidence in plain words. | No |
-| `Unpack to File...` | Unpacks the file behind the current view and asks where to save it (default `<name>.unpacked<.ext>` next to the input). | Only if *Annotate View After Unpacking* is on (the default) |
-| `Unpack and Open...` | Like *Unpack to File...*, but opens the result in a new tab right away. | As above |
-| `Mark Original Entry Point` | Unpacks in memory and bookmarks where the original entry point will be once the code is decompressed: a `[UPX]` comment, the label `upx_original_entry` and a `UPX` tag. Then it moves the view there. The view stays packed, so the bytes at that address are not the real code yet. Use *Unpack to File...* to analyse the code. Only the PE or ELF view has load addresses (a rebased view is marked at the rebased address); in the Raw view the command reports that the entry point is not mapped. | Yes |
-| `Clear Annotations` | Removes every comment, label, tag and metadata entry that UPX Unpacker added, in one undo step. Offered only after the plugin stored something in the view. | Yes |
+| Plugins > UPX Unpacker > `Detect UPX` | Reports the format, UPX release, method, filter and confidence, and whether the file can be unpacked, with the evidence in plain words. | No |
+| Plugins > UPX Unpacker > `Unpack to File...` | Unpacks the file behind the current view and asks where to save it (default `<name>.unpacked<.ext>` next to the input). | Only if *Annotate View After Unpacking* is on (the default) |
+| Plugins > UPX Unpacker > `Unpack and Open...` | Like *Unpack to File...*, but opens the result in a new tab right away. | As above |
+| Plugins > UPX Unpacker > `Mark Original Entry Point` | Unpacks in memory and bookmarks where the original entry point will be once the code is decompressed: a `[UPX]` comment, the label `upx_original_entry` and a `UPX` tag. Then it moves the view there. The view stays packed, so the bytes at that address are not the real code yet. Use *Unpack to File...* to analyse the code. Only the PE or ELF view has load addresses (a rebased view is marked at the rebased address); in the Raw view the command reports that the entry point is not mapped. | Yes |
+| Plugins > UPX Unpacker > `Clear Annotations` | Removes every comment, label, tag and metadata entry that UPX Unpacker added, in one undo step. Offered only after the plugin stored something in the view. | Yes |
 
 The unpack and mark commands are offered only for files that look UPX packed:
 the file contains `UPX!` or `UPX0`/`UPX1`, or *Detect UPX* found UPX structures
 in it (useful for files whose markers were wiped).
 
-All work runs in a cancellable background task that reports how many MiB have
-been decompressed so far. Each report shows:
+Detection and unpacking run in a cancellable background task that reports how
+many MiB have been decompressed; Clear Annotations and the Transform run
+immediately. Each report shows:
 
 - **Status** - `complete`, or `INCOMPLETE` when something could not be
   restored. Examples are an unsupported filter, a checksum mismatch or an
@@ -131,7 +146,10 @@ A decode transform named **UPX** is registered:
 - **From Python**: `binaryninja.Transform["UPX"].decode(data)` returns the
   unpacked bytes.
 
-Failures are written to the log.
+The transform runs synchronously on the calling thread (from the Transform
+menu, the UI thread) and cannot be cancelled. Input larger than *Maximum
+Input / Output Size* is refused with a log message; use *Unpack to File...*
+for large files. Failures are written to the log.
 
 ### Settings
 
@@ -139,7 +157,7 @@ Under *Settings > UPX Unpacker*:
 
 | Setting | Key | Default | Meaning |
 |---|---|---|---|
-| Maximum Input / Output Size (MiB) | `upx_unpacker.maxOutputMiB` | 256 | Largest input file and largest decompressed payload. A size error names this setting. |
+| Maximum Input / Output Size (MiB) | `upx_unpacker.maxOutputMiB` | 256 | Largest input file, decompressed payload and unpacked file (1-256). A size error names this setting. |
 | Verify Checksums | `upx_unpacker.verifyChecksums` | false | Refuse to unpack when a stored Adler-32 checksum does not match (by default the mismatch is reported). |
 | Output Name Suffix | `upx_unpacker.outputSuffix` | `.unpacked` | Inserted before the extension of the default output name (`app.exe` becomes `app.unpacked.exe`). |
 | Annotate View After Unpacking | `upx_unpacker.annotateView` | true | Unpack to File / Unpack and Open also annotate the packed view. Detect UPX never changes the view; Mark Original Entry Point always does. |
@@ -163,43 +181,99 @@ print(hex(result.oep_address), result.complete, result.issues, result.notes)
 
 ## Limitations
 
-- Only PE (`win32/pe`, `win64/pe`, ARM64 and ARM PE) and ELF formats are
-  unpacked. Other UPX formats (Mach-O, DOS, Linux kernel images, ...) are
-  detected and reported as not supported.
+- Only PE (`win32/pe`, `win64/pe` and ARM64 PE) and ELF formats are
+  unpacked. Other UPX formats (Windows CE `arm/pe`, Mach-O, DOS, Linux kernel
+  images, ...) are detected and reported as not supported.
 - The CL1B, ZSTD and BZIP2 methods are not supported.
 - Android shared libraries packed with `--android-shlib`, and shared
   libraries packed by UPX 3.9x (whose first block is not the ELF header), are
   rejected with a clear error.
-- On Linux, UPX only packs shared libraries that have `DT_INIT`, and that case
-  is covered by the corpus. The restoration of a hooked `DT_INIT_ARRAY[0]`
-  follows the UPX sources but is tested only with synthetic files.
+- On Linux, UPX packs shared libraries that have `DT_INIT`, and that case is
+  restored. A library whose UPX loader is reached through `DT_INIT_ARRAY` or
+  `DT_PREINIT_ARRAY` instead is unpacked, but that entry is not restored, so
+  the result is marked INCOMPLETE.
 - UPX removes a PE certificate when it packs, so a signature cannot be
   restored. Like `upx -d`, the rebuilt file has no import-address-table or
   bound-import directory entry.
-- When a PE file has lost its PackHeader, the filter is recovered from the
-  loader code and the call targets. For i386 files the loader's unfilter
-  loop names the filter (on the corpus every i386 filter is recovered
-  exactly); x64 and ARM PE files have a single candidate filter, ARM64 two.
-  It is still inference, so the status says `filter guessed`. When the
-  loader code is modified as well, the choice rests on the call targets
-  alone.
-- Windows CE (`arm/pe`) files are handled as the UPX sources describe, but
-  none are part of the corpus.
+- When a PE file has lost its PackHeader, the filter is inferred from the
+  call and jump targets alone, which is a guess (the status says
+  `filter guessed`). On the real-UPX files above, the output still matched
+  `upx -d` for the filters UPX chose by default (`0x26` for x86, `0x49` for
+  x64, `0x52` for ARM64) and for `0x25` and `0x46`; the CALL-only filters
+  `0x11` and `0x14` were taken for related filters, so some branch targets
+  stayed wrong, and for the JMP-only filter `0x12` no filter was found (the
+  result is INCOMPLETE).
 - Decompression is pure Python: NRV runs at roughly 8-20 MB/s and LZMA uses
   the standard-library decoder. The built-in LZMA decoder for `lc + lp > 4`
-  is much slower.
+  (also used on Python builds without the `lzma` module) is much slower.
+
+## Prior art
+
+UPX Unpacker is a small helper that stands on the work of others, with
+gratitude to:
+
+- [UPX](https://github.com/upx/upx), the Ultimate Packer for eXecutables, by
+  Markus F.X.J. Oberhumer, Laszlo Molnar and John F. Reiser (GPL-2.0-or-later,
+  with the UPX exception for compressed executables). UPX defines the packed
+  format, and `upx -d` remains the authoritative way to unpack it; this
+  plugin only tries to reproduce its result inside Binary Ninja for the
+  formats listed above, and `upx -d` output was the reference for every
+  comparison.
+- [UCL](http://www.oberhumer.com/opensource/ucl/) by Markus F.X.J. Oberhumer
+  (GPL-2.0-or-later), the compression library behind the NRV2B, NRV2D and
+  NRV2E formats.
+- The [LZMA SDK](https://www.7-zip.org/sdk.html) by Igor Pavlov (public
+  domain), whose LZMA specification the built-in decoder follows.
+- [UnpacMe for Binary Ninja](https://github.com/Vector35/unpacme) by
+  Vector 35 (MIT), which sends files to the unpac.me automated unpacking
+  service and loads the results.
+- [Un{i}packer](https://github.com/unipacker/unipacker) by the Un{i}packer
+  project (GPL-2.0), an emulation-based unpacker for Windows binaries that
+  also handles UPX.
+
+No code from these projects is used; this implementation follows the public
+PE/COFF and ELF specifications, RFC 1951 (DEFLATE) and the LZMA
+specification, and for the UPX container itself it takes the output of
+`upx -d` as the reference. UPX Unpacker is not affiliated with or endorsed by
+the UPX authors or any of the projects above. Any mistakes in it are ours
+alone; when `upx -d` can unpack a file, it remains the reference to rely on.
 
 ## Development
 
+Run the tests as CI does (Python 3.10-3.13 on Linux, Windows and macOS):
+
 ```
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
-The tests use a fake `binaryninja` package (`tests/fake_binaryninja`), so
-Binary Ninja is not needed to run them. `tests/corpus/tools/build.sh`
-documents how the real-UPX corpus was produced: generated sources, compilers,
-UPX releases and options.
+`coverage report` fails when the line and branch coverage of
+`upx_unpacker/core` drops below 90%. The tests use a fake `binaryninja`
+package (`tests/fake_binaryninja`), so Binary Ninja is not needed to run them.
+The packed files they use are generated by the tests themselves
+(`tests/_pe_builder.py`, `tests/_elf_builder.py`).
+
+The comparison with real UPX output is opt-in. Its 42 packed files are not
+part of this repository, because every one of them contains UPX's own loader
+code (GPL-2.0-or-later with the UPX exception) and some contain C runtime
+startup code. `tests/corpus/manifest.json` records each file's name, the UPX
+release and options that packed it and the expected hashes, and
+`tests/corpus/PROVENANCE.md` and `tests/corpus/tools/build.sh` document how
+the files were produced: generated sources, compilers, UPX releases and
+options.
+
+Optional tests are skipped unless their environment variable is set:
+
+| Variable | Effect |
+|---|---|
+| `UPX_UNPACKER_CORPUS=<dir>` | Compare the output with `upx -d` for the real-UPX files in `<dir>` (the xz-compressed files named in `tests/corpus/manifest.json`). |
+| `UPX_UNPACKER_REAL_BINARIES=1` | Also check the PE checksum against Windows system files (`kernel32.dll`, `ntdll.dll`, ...). |
+| `UPX_UNPACKER_PERF=1` | Run the wall-clock benchmark: 256 MiB of zero padding after an ELF trailer is skipped within seconds. |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+UPX Unpacker bundles no third-party code or data. The real-UPX test files are
+not distributed (see `tests/corpus/PROVENANCE.md`).
+
+MIT, see [LICENSE](LICENSE).

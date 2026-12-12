@@ -17,7 +17,7 @@ import _elf_builder as eb
 import _nrv_ref as ref
 import _pe_builder as pb
 from _samples import code_bytes
-from upx_unpacker.core import codecs, detect, elf, elf_rebuild, filters, imports, lzma_py, nrv, pe, pe_rebuild, unpack
+from upx_unpacker.core import codecs, detect, elf, elf_rebuild, filters, imports, lzma_py, nrv, pe, pe_rebuild, pe_unpack, unpack
 from upx_unpacker.core.errors import ParseError
 
 ITERATIONS = 2000
@@ -143,14 +143,28 @@ def small_elf_pair():
     return built, eb.pack_elf(built.data, 2, filter_id=0x49, blocksize=0x200)
 
 
+def _far_raw_pointers(obuf, ctx):
+    """pack_pe payload hook: every stored PointerToRawData moved 32 MiB up (beyond SMALL.max_output)."""
+    table = ctx["skip"] + ctx["hdr_size"]
+    for index in range(ctx["nsec"]):
+        entry = table + 40 * index + 20
+        pointer = struct.unpack_from("<I", obuf, entry)[0]
+        if pointer:
+            struct.pack_into("<I", obuf, entry, pointer + (32 << 20))
+
+
 def test_fuzz_unpack_pe(small_pe_pair):
     rng = random.Random(42)
+    pick = random.Random(7)  # chooses the seed file without disturbing the mutation sequence
     built, packed = small_pe_pair
+    far = pb.pack_pe(built.data, 2, 0x26, payload_hook=_far_raw_pointers)
     ph_off = packed.packheader_offset
+    assert far.packheader_offset == ph_off
     focus_regions = [(ph_off, ph_off + 32), (ph_off + 32, ph_off + 96), (0, 0x200)]
     successes = 0
     for _ in range(ITERATIONS):
-        data = mutate(rng, packed.data, rng.choice(focus_regions))
+        seed = far if pick.random() < 0.25 else packed
+        data = mutate(rng, seed.data, rng.choice(focus_regions))
         info = detect.detect_upx(data)
         if info is None:
             continue
@@ -182,10 +196,47 @@ def test_fuzz_pure_python_lzma():
     rng = random.Random(42)
     sample = b"pure python lzma fuzz " * 30 + bytes(range(64))
     stream = codecs.lzma_compress_upx(sample, lc=3, lp=0, pb=2)[2:]
-    for _ in range(ITERATIONS // 4):
+    for _ in range(ITERATIONS):
         data = mutate(rng, stream)
-        out = safe(lzma_py.lzma1_decompress, data, len(sample), rng.choice((3, 8)), rng.choice((0, 2)), 2)
+        lc, lp, pb_bits = rng.randrange(9), rng.randrange(5), rng.randrange(5)
+        partial = rng.random() < 0.3
+        out = safe(lzma_py.lzma1_decompress, data, len(sample), lc, lp, pb_bits, partial=partial)
         assert out is None or len(out) <= len(sample)
+
+
+def _export_body(exp_rva: int) -> bytes:
+    """A packed export directory: three functions (one forwarder), two names, then the strings."""
+    funcs = exp_rva + 40
+    nameptrs = funcs + 12
+    ords = nameptrs + 8
+    strings = ords + 4
+    pool = bytearray(b"lib.dll\x00")
+    name_rvas = []
+    for name in (b"alpha", b"beta"):
+        name_rvas.append(strings + len(pool))
+        pool += name + b"\x00"
+    forwarder = strings + len(pool)
+    pool += b"OTHER.func\x00"
+    header = struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, strings, 1, 3, 2, funcs, nameptrs, ords)
+    return header + struct.pack("<III", 0x2000, forwarder, 0x2010) + struct.pack("<II", *name_rvas) + \
+        struct.pack("<HH", 0, 2) + bytes(pool)
+
+
+def test_fuzz_export_rebuild():
+    rng = random.Random(42)
+    exp_rva = 0x1000
+    body = _export_body(exp_rva)
+    targets = INTERESTING + (0xFFFFFFF0, 0xFFFFFF00, 0xFFFF0000, (1 << 32) - len(body), 0x8000)
+    rebuilt = 0
+    for _ in range(ITERATIONS):
+        data = mutate(rng, body, (0, 40)) if rng.random() < 0.8 else body
+        img = pe.parse_pe(pb.build_pe([(".edata", data.ljust(0x200, b"\x00"), pb.CODE)], 0).data)
+        size = rng.choice((len(body), len(data), rng.randrange(0x400), 0x7FFFFFFF))
+        out = safe(pe_unpack._rebuild_exports, img, exp_rva, size, rng.choice(targets))
+        if out is not None:
+            rebuilt += 1
+            assert len(out) >= 40
+    assert rebuilt
 
 
 def test_fuzz_upx_imports():
@@ -201,6 +252,13 @@ def test_fuzz_upx_imports():
         safe(imports.parse_upx_imports, mutate(rng, blob), dll_name_resolver=lambda ref: "x.dll")
 
 
+def _section_rva(rng: random.Random) -> int:
+    """Usually a plausible RVA; sometimes one near 4 GiB, where the import section would start above 2**32."""
+    if rng.random() < 0.15:
+        return rng.choice((0xFFFFF000, 0xFFFFFFFF - rng.randrange(1 << 16), 0x80000000, 0x20000000))
+    return rng.choice((0x1000, rng.randrange(1 << 16)))
+
+
 def test_fuzz_pe_parser_and_rebuild(small_pe_pair):
     rng = random.Random(42)
     built, packed = small_pe_pair
@@ -212,7 +270,7 @@ def test_fuzz_pe_parser_and_rebuild(small_pe_pair):
             safe(img.read_rva, rng.randrange(1 << 16), rng.randrange(64))
             safe(img.read_cstring_rva, rng.randrange(1 << 16))
             specs = [
-                pe_rebuild.SectionSpec(".s", rng.choice((0x1000, rng.randrange(1 << 16))), bytes(rng.randrange(64)), rng.randrange(0x3000))
+                pe_rebuild.SectionSpec(".s", _section_rva(rng), bytes(rng.randrange(64)), rng.randrange(0x3000))
                 for _ in range(rng.randint(0, 3))
             ]
             entries = [imports.ImportEntry("k.dll", ["f"], rng.choice((0, 0x1000, rng.randrange(1 << 32))))] if rng.random() < 0.5 else []

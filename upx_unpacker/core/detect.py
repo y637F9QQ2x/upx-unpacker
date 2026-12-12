@@ -35,16 +35,18 @@ from __future__ import annotations
 import re
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .codecs import METHOD_NAMES, SUPPORTED_METHODS, decompress, is_supported_method, method_name
 from .elf import ELF_MAGIC, ElfHeader, parse_elf_header
-from .errors import ParseError, UnsupportedError
+from .errors import CancelledError, ParseError, UnsupportedError
 from .pe import PEImage, is_pe, parse_pe
 from .reader import BytesLike, as_bytes, check_range, u16_at, u32_at
 
 __all__ = [
     "BInfo",
+    "FORMAT_ARM_PE",
     "FORMAT_NAMES",
     "LInfo",
     "PACKHEADER_SIZE",
@@ -73,7 +75,7 @@ L_INFO_SIZE = 12
 P_INFO_SIZE = 12
 B_INFO_SIZE = 12
 
-FORMAT_NAMES: Dict[int, str] = {
+FORMAT_NAMES: Mapping[int, str] = MappingProxyType({
     1: "dos/com", 2: "dos/sys", 3: "dos/exe", 4: "djgpp2/coff", 5: "watcom/le",
     7: "dos/exeh", 8: "tmt/adam", 9: "win32/pe", 10: "linux/i386", 12: "linux/elf386",
     14: "linux/sh386", 15: "vmlinuz/i386", 16: "bvmlinuz/i386", 18: "ps1/exe",
@@ -88,9 +90,13 @@ FORMAT_NAMES: Dict[int, str] = {
     133: "linux/armeb", 134: "macho/fat", 135: "vmlinux/armeb", 136: "vmlinux/ppc32",
     137: "linux/mips", 138: "dylib/ppc32", 139: "macho/ppc64", 140: "linux/ppc64",
     141: "vmlinux/ppc64", 142: "dylib/ppc64",
-}
+})
 
 PE_FORMATS = frozenset({9, 21, 36, 43, 44})
+#: Windows CE files (``arm/pe``): detected and reported, but not unpacked.
+FORMAT_ARM_PE = 21
+#: PE/COFF machines of 32-bit ARM code (ARM, Thumb, ARMv7 Thumb-2), which UPX packs as ``arm/pe``.
+_ARM32_MACHINES = frozenset({0x01C0, 0x01C2, 0x01C4})
 UNIX_FORMATS = frozenset({10, 12, 14, 20, 22, 23, 24, 25, 26, 30, 39, 42, 45, 132, 133, 137, 140})
 _DOS_FORMATS = frozenset({1, 2, 3, 7})
 
@@ -100,6 +106,12 @@ _ELF_SCAN_LIMIT = 256 * 1024
 _PE_SCAN_LIMIT = 8192
 _TRAILER_WINDOW = 8192 + 64
 _PROBE_HEADER_LIMIT = 64 * 1024
+#: Decompressing first-block probes per detection; later ELF candidates count as unprobed.
+_MAX_PROBES = 64
+#: Bytes examined per C-level call while trailing zero padding is skipped.
+_STRIP_WINDOW = 1 << 20
+
+_CancelCallback = Optional[Callable[[], bool]]
 
 
 @dataclass(frozen=True)
@@ -228,6 +240,8 @@ class UPXInfo:
         """Return ``(can_unpack, reason)``; *reason* explains a ``False``."""
         if not (self.is_pe or self.is_elf):
             return False, f"format {self.format_name} is not supported (PE and ELF only)"
+        if self.format == FORMAT_ARM_PE:
+            return False, "Windows CE (arm/pe) files are not supported"
         if self.method and not is_supported_method(self.method):
             return False, f"compression method {self.method_name} is not supported"
         if self.is_pe and self.packheader is None and "section-layout" not in self.evidence:
@@ -403,9 +417,16 @@ def find_trailer_packheader(data: BytesLike, big_endian: bool = False) -> Option
     the file offset of ``p_info``.  Trailing zero padding is ignored.
     """
     buf = as_bytes(data)
-    last = len(buf) - 1
-    while last >= 0 and buf[last] == 0:
-        last -= 1
+    # Index of the last non-zero byte (-1 if none), found window by window at C speed.
+    end = len(buf)
+    while end > 0:
+        lo = max(0, end - _STRIP_WINDOW)
+        kept = len(buf[lo:end].rstrip(b"\x00"))
+        if kept:
+            end = lo + kept
+            break
+        end = lo
+    last = end - 1
     if last < PACKHEADER_SIZE + 3:
         return None
     lo = max(0, last - _TRAILER_WINDOW)
@@ -426,6 +447,13 @@ def find_trailer_packheader(data: BytesLike, big_endian: bool = False) -> Option
 # ---------------------------------------------------------------------------
 # Detection
 # ---------------------------------------------------------------------------
+
+
+def _pe_format(pe: Optional[PEImage]) -> int:
+    """The UPX format of a PE file whose PackHeader is gone, from its header."""
+    if pe is not None and pe.machine in _ARM32_MACHINES:
+        return FORMAT_ARM_PE
+    return 36 if pe is not None and pe.is64 else 9
 
 
 def _pe_detect(buf: bytes) -> Optional[UPXInfo]:
@@ -489,7 +517,7 @@ def _pe_detect(buf: bytes) -> Optional[UPXInfo]:
         is_pe=True,
         is_elf=False,
         l_info_offset=None,
-        format=ph.format if ph else (36 if pe is not None and pe.is64 else 9),
+        format=ph.format if ph else _pe_format(pe),
         packheader=ph,
         magic_intact=ph.magic_ok if ph else False,
         big_endian=False,
@@ -509,13 +537,17 @@ def _plausible_first_block(b: BInfo, file_size: int, limit: int) -> bool:
     return b.data_offset + b.sz_cpr <= file_size
 
 
-def _probe_first_block(buf: bytes, b: BInfo, method: int, header: Optional[ElfHeader]) -> bool:
+def _probe_first_block(
+    buf: bytes, b: BInfo, method: int, header: Optional[ElfHeader], should_cancel: _CancelCallback = None
+) -> bool:
     """Decompress a small first block and check that it is an ELF header."""
     if b.sz_unc > _PROBE_HEADER_LIMIT:
         return False
     raw = buf[b.data_offset : b.data_offset + b.sz_cpr]
     try:
-        out = raw if b.is_stored else decompress(method, raw, b.sz_unc, max_output=_PROBE_HEADER_LIMIT)
+        out = raw if b.is_stored else decompress(
+            method, raw, b.sz_unc, max_output=_PROBE_HEADER_LIMIT, should_cancel=should_cancel
+        )
     except ParseError:
         return False
     if out[:4] != ELF_MAGIC or len(out) < 16:
@@ -525,7 +557,12 @@ def _probe_first_block(buf: bytes, b: BInfo, method: int, header: Optional[ElfHe
     return True
 
 
-def _elf_detect(buf: bytes) -> Optional[UPXInfo]:
+def _cancel(should_cancel: _CancelCallback) -> None:
+    if should_cancel is not None and should_cancel():
+        raise CancelledError("detection cancelled")
+
+
+def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[UPXInfo]:
     try:
         header: Optional[ElfHeader] = parse_elf_header(buf)
     except ParseError:
@@ -535,8 +572,11 @@ def _elf_detect(buf: bytes) -> Optional[UPXInfo]:
     trailer = find_trailer_packheader(buf, be)
     ph = trailer[0] if trailer else None
     chains: List[Tuple[int, LInfo, PInfo, BInfo, List[str]]] = []
+    probes = 0
 
     def consider(l_off: int, origin: str) -> None:
+        nonlocal probes
+        _cancel(should_cancel)
         try:
             linfo = parse_l_info(buf, l_off, be)
             pinfo = parse_p_info(buf, l_off + L_INFO_SIZE, be)
@@ -559,7 +599,13 @@ def _elf_detect(buf: bytes) -> Optional[UPXInfo]:
         if 0 < linfo.lsize <= l_off and zlib.adler32(buf[l_off - linfo.lsize : l_off]) == linfo.checksum:
             score += 5
             notes.append("l_info-checksum-ok")
-        if _probe_first_block(buf, binfo, method, header):
+        # Real files have one or two candidates (the trailer-offset chain comes
+        # first); after _MAX_PROBES decompressions the rest count as unprobed.
+        probed = False
+        if probes < _MAX_PROBES:
+            probes += 1
+            probed = _probe_first_block(buf, binfo, method, header, should_cancel)
+        if probed:
             score += 35
             notes.append("first-block-is-elf-header")
         elif not linfo.magic_ok or not p_ok:
@@ -575,6 +621,8 @@ def _elf_detect(buf: bytes) -> Optional[UPXInfo]:
     if not chains:
         limit = min(len(buf) - L_INFO_SIZE - P_INFO_SIZE - B_INFO_SIZE, _ELF_SCAN_LIMIT)
         for l_off in range(0, max(0, limit), 4):
+            if not l_off & 0x3FFF:  # every 4096 offsets
+                _cancel(should_cancel)
             # Cheap pre-filter on the b_info method byte before full parsing.
             if buf[l_off + 32] in SUPPORTED_METHODS or (ph is not None and buf[l_off + 32] == 0):
                 consider(l_off, "structure-scan")
@@ -657,18 +705,19 @@ def _with_release(info: Optional[UPXInfo], buf: bytes) -> Optional[UPXInfo]:
     return replace(info, release=release) if release else info
 
 
-def detect_upx(data: BytesLike) -> Optional[UPXInfo]:
+def detect_upx(data: BytesLike, *, should_cancel: _CancelCallback = None) -> Optional[UPXInfo]:
     """Detect UPX packing in a PE or ELF image.
 
     Returns ``None`` when nothing UPX-like is found.  Never raises for
-    malformed input.
+    malformed input.  *should_cancel* is polled while ELF block chains are
+    searched and probed; returning True raises :class:`~.errors.CancelledError`.
     """
     buf = as_bytes(data)
     try:
         if is_pe(buf):
             return _with_release(_pe_detect(buf), buf)
         if buf[:4] == ELF_MAGIC:
-            return _with_release(_elf_detect(buf), buf)
+            return _with_release(_elf_detect(buf, should_cancel), buf)
     except ParseError:  # pragma: no cover - defensive, parsers are guarded above
         return None
     headers = find_packheaders(buf)

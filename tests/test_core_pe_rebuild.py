@@ -7,7 +7,7 @@ import pytest
 import _pe_builder as pb
 from _samples import pe_sample
 from upx_unpacker.core import pe as P
-from upx_unpacker.core.errors import ParseError
+from upx_unpacker.core.errors import LimitError, ParseError
 from upx_unpacker.core.imports import ImportEntry
 from upx_unpacker.core.pe_rebuild import SectionSpec, build_import_section, rebuild_pe
 
@@ -139,6 +139,16 @@ def test_invalid_section_tables():
         rebuild_pe(template, low, 0x100, [])
     with pytest.raises(TypeError):
         rebuild_pe(template, ["text"], 0, [])  # type: ignore[list-item]
+
+
+@pytest.mark.parametrize("rva", [0xFFFFF000, 0xFFFFFFFF, 0x80000000, 0x20000000])
+def test_sections_ending_beyond_the_image_limit(rva):
+    # With imports the new import section would start above 4 GiB (this raised OverflowError).
+    spec = SectionSpec(".a", rva, b"x", 0x10000)
+    with pytest.raises(LimitError, match="SizeOfImage"):
+        rebuild_pe(_template(), [spec], 0, [ImportEntry("k.dll", ["f"], 0)])
+    with pytest.raises(LimitError, match="SizeOfImage"):
+        rebuild_pe(_template(), [spec], 0, [])
 
 
 def test_data_longer_than_room_is_trimmed():

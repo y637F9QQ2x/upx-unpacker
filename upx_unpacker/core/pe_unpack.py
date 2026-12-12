@@ -1,4 +1,6 @@
-"""Unpacking of UPX-packed PE files (``win32/pe``, ``win64/pe``, ``arm/pe``, ``win64/pe-arm64``).
+"""Unpacking of UPX-packed PE files (``win32/pe``, ``win64/pe``, ``win64/arm64``).
+
+Windows CE files (``arm/pe``) are detected but not unpacked.
 
 Payload layout (one compressed block that starts right after the PackHeader)::
 
@@ -13,7 +15,7 @@ Payload layout (one compressed block that starts right after the PackHeader)::
     [exact gaps, flags:u32, gap_size:u32]   only for --exact (header version 14)
     extra-info offset:u32             last four bytes
 
-The restore steps follow the reference unpacker (``PeFile::unpack0``):
+The restore steps produce the file that ``upx -d`` writes:
 
 1. undo the branch filter over ``[BaseOfCode, +SizeOfCode)``;
 2. rebuild the import directory at its original RVA: descriptors at the
@@ -25,8 +27,8 @@ The restore steps follow the reference unpacker (``PeFile::unpack0``):
 4. rebuild the export directory when UPX moved it;
 5. copy the resources UPX kept uncompressed back to their original RVAs and
    restore the resource directory when UPX cleared it;
-6. write the file like the reference unpacker: DOS stub, stored headers,
-   sections at their original raw offsets, overlay.
+6. write the file in the same layout as ``upx -d``: DOS stub, stored
+   headers, sections at their original raw offsets, overlay.
 
 When the stored section table cannot be laid out that way, the generic
 rebuilder in :mod:`.pe_rebuild` is used instead (with a new import section).
@@ -34,14 +36,24 @@ rebuilder in :mod:`.pe_rebuild` is used instead (with a new import section).
 
 from __future__ import annotations
 
+import heapq
 import zlib
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from .codecs import NRV_METHODS, METHOD_DEFLATE, METHOD_LZMA, decompress, is_supported_method, lzma_decompress_upx
-from .detect import PackHeader, UPXInfo
-from .errors import DecompressionError, FilterError, LimitError, NotPackedError, ParseError, TruncatedError, UnsupportedError
-from .filters import filter_name, guess_filter, is_supported_filter, stub_filter_hint, unfilter
+from .detect import FORMAT_ARM_PE, PackHeader, UPXInfo
+from .errors import (
+    CancelledError,
+    DecompressionError,
+    FilterError,
+    LimitError,
+    NotPackedError,
+    ParseError,
+    TruncatedError,
+    UnsupportedError,
+)
+from .filters import filter_name, guess_filter, is_supported_filter, unfilter
 from .imports import ImportEntry, ordinal_name
 from .nrv import nrv_decompress_ex
 from .pe import (
@@ -84,6 +96,17 @@ _MAX_IMPORT_ENTRIES = 1 << 16
 _MAX_DLLS = 4096
 _MAX_RES_NODES = 1 << 16
 _MAX_NAME = 4096
+#: Export ordinals and name-ordinal indices are 16-bit values, so no real DLL exceeds this.
+_MAX_EXPORTS = 1 << 16
+#: Base relocations accepted per image (main list and 16-bit lists together).
+_MAX_RELOCS = 1 << 22
+#: ``PE\0\0`` positions tried as the stored header when a decoded payload is trimmed.
+_MAX_TRIM_CANDIDATES = 1024
+#: Largest distance from the stored header to the end of the payload: the header,
+#: up to 96 section headers, the extra-information fields and room for ``--exact`` gap data.
+_MAX_TRAILER_SPAN = 1 << 20
+#: Occurrences of a candidate's offset checked as the last word of the payload.
+_MAX_TRAILER_HITS = 64
 
 
 def _adler(data: BytesLike) -> int:
@@ -113,17 +136,21 @@ def _plausible_payload_end(out: bytes, end: int) -> bool:
     if skip + NT_HEADERS_SIZE_PE32 > end - 4 or out[skip : skip + 4] != b"PE\x00\x00":
         return False
     try:
-        _, nsec, _, _, _, opt = parse_nt_headers(out[skip : end - 4])
+        # parse_nt_headers reads at most NT_HEADERS_SIZE_PE32_PLUS bytes, so a longer slice changes nothing.
+        _, nsec, _, _, _, opt = parse_nt_headers(out[skip : min(end - 4, skip + NT_HEADERS_SIZE_PE32_PLUS)])
     except ParseError:
         return False
     hdr = NT_HEADERS_SIZE_PE32_PLUS if opt.is64 else NT_HEADERS_SIZE_PE32
     rest = end - 4 - (skip + hdr + SECTION_HEADER_SIZE * nsec)
-    return 0 < nsec <= 96 and (rest in (0, 2, 5, 7, 8, 10, 13, 15) or _looks_exact(out[:end], end - 4 - rest))
+    return 0 < nsec <= 96 and (rest in (0, 2, 5, 7, 8, 10, 13, 15) or _looks_exact(out, end - 4 - rest, end))
 
 
-def _looks_exact(payload: bytes, ext: int) -> bool:
-    """True when the extra information ends with a consistent ``--exact`` trailer (flags, gap size)."""
-    end = len(payload) - 4
+def _looks_exact(payload: bytes, ext: int, length: Optional[int] = None) -> bool:
+    """True when the extra information ends with a consistent ``--exact`` trailer (flags, gap size).
+
+    *length* is where the payload ends inside *payload* (default: all of it).
+    """
+    end = (len(payload) if length is None else length) - 4
     if end - 8 < ext:
         return False
     flags, gap_size = u32_at(payload, end - 8), u32_at(payload, end - 4)
@@ -133,17 +160,31 @@ def _looks_exact(payload: bytes, ext: int) -> bool:
     return rest in (0, 2)  # + the icon-directory count when the original had resources
 
 
-def _trim_payload(out: bytes) -> Optional[bytes]:
-    """Find where a payload decoded past its real end actually stops."""
-    pos = out.find(b"PE\x00\x00")
-    while pos >= 0:
+def _trim_payload(out: bytes, should_cancel: Optional[Callable[[], bool]] = None) -> Optional[bytes]:
+    """Find where a payload decoded past its real end actually stops.
+
+    The stored header sits at the end of the real payload and only decoder
+    overrun follows it, so candidates are tried from the end of *out*.  The
+    work is bounded: at most :data:`_MAX_TRIM_CANDIDATES` headers, each
+    looked up within :data:`_MAX_TRAILER_SPAN` bytes and with at most
+    :data:`_MAX_TRAILER_HITS` candidate ends.
+    """
+    tried = 0
+    pos = out.rfind(b"PE\x00\x00")
+    while pos >= 0 and tried < _MAX_TRIM_CANDIDATES:
+        tried += 1
+        if should_cancel is not None and should_cancel():
+            raise CancelledError("unpacking cancelled")
         key = pos.to_bytes(4, "little")
-        hit = out.find(key, pos + NT_HEADERS_SIZE_PE32)
-        while hit >= 0:
+        stop = min(len(out), pos + _MAX_TRAILER_SPAN)
+        hit = out.find(key, pos + NT_HEADERS_SIZE_PE32, stop)
+        hits = 0
+        while hit >= 0 and hits < _MAX_TRAILER_HITS:
+            hits += 1
             if _plausible_payload_end(out, hit + 4):
                 return out[: hit + 4]
-            hit = out.find(key, hit + 1)
-        pos = out.find(b"PE\x00\x00", pos + 1)
+            hit = out.find(key, hit + 1, stop)
+        pos = out.rfind(b"PE\x00\x00", 0, pos)
     return None
 
 
@@ -176,7 +217,7 @@ def _probe_pe_payload(
             continue
         except MemoryError:  # pragma: no cover - depends on the host
             continue
-        trimmed = _trim_payload(out)
+        trimmed = _trim_payload(out, monitor.should_cancel)
         if trimmed is not None:
             return trimmed, method
     return None
@@ -402,9 +443,8 @@ def _restore_imports(
     inamespos: int,
     thunk: int,
     ord_mask: int,
-    set_oft: bool,
 ) -> None:
-    """Write descriptors, names and thunks back in place (``PeFile::rebuildImports``)."""
+    """Write descriptors, names and thunks back in place."""
     rvamin = image.rvamin
     sdllnames = align_up(sum(len(name.encode("latin-1")) + 1 for name, _, _ in dlls), 2)
     desc = import_rva
@@ -421,8 +461,6 @@ def _restore_imports(
         else:
             image.write(image.uint(desc + 12, 4), raw_name)
         image.put_uint(desc + 16, 4, iat)
-        if set_oft:
-            image.put_uint(desc, 4, iat)
         slot = iat
         for item in items:
             if item.kind == "name":
@@ -449,12 +487,13 @@ def _restore_imports(
 # ---------------------------------------------------------------------------
 
 
-def decode_relocs(data: BytesLike, offset: int, limit: int) -> Tuple[List[int], int]:
+def decode_relocs(data: BytesLike, offset: int, limit: int, *, max_count: int = 1 << 24) -> Tuple[List[int], int]:
     """Decode UPX's delta-coded fixup list at *offset*; return ``(positions, end_offset)``.
 
     Codes: a byte below 0xF0 is the delta; ``0xF0 | hi`` + le16 is a 20-bit
     delta; ``0xF0 0x00 0x00`` + le32 is a 32-bit delta; 0 terminates.  The
-    first position is ``-4 + delta``.  Positions are relative to rvamin.
+    first position is ``-4 + delta``.  Positions are relative to rvamin and
+    strictly increasing; more than *max_count* of them raise :class:`LimitError`.
     """
     buf = as_bytes(data)
     pos = offset
@@ -484,14 +523,22 @@ def decode_relocs(data: BytesLike, offset: int, limit: int) -> Tuple[List[int], 
         pc += delta
         if pc + 4 > limit:
             raise ParseError(f"relocation at 0x{pc:x} lies outside the image")
-        if len(out) >= 1 << 24:
+        if len(out) >= max_count:
             raise LimitError("too many relocations")
         out.append(pc)
 
 
-def build_reloc_table(relocs: List[Tuple[int, int]]) -> bytes:
-    """Serialise ``(rva, type)`` pairs as IMAGE_BASE_RELOCATION blocks (``Reloc::finish``)."""
-    entries = sorted(set(relocs))
+def build_reloc_table(
+    relocs: List[Tuple[int, int]], main: Iterable[int] = (), main_type: int = REL_HIGHLOW
+) -> bytes:
+    """Serialise ``(rva, type)`` pairs as IMAGE_BASE_RELOCATION blocks (sorted, one block per page).
+
+    *main* holds further RVAs of type *main_type*; they must be strictly
+    increasing and of a type that *relocs* does not use (the main fixup list
+    against the 16-bit lists), which gives the same table as passing them as
+    pairs without building a tuple for each of them.
+    """
+    entries = heapq.merge(sorted(set(relocs)), ((rva, main_type) for rva in main))
     out = bytearray()
     block_start = -1
     page = 0
@@ -519,12 +566,22 @@ def _finish_block(out: bytearray, start: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _rebuild_exports(pe: PEImage, packed_rva: int, packed_size: int, new_rva: int) -> bytes:
-    """Parse the packed export directory and serialise it for *new_rva* (``Export::convert/build``)."""
+def _rebuild_exports(
+    pe: PEImage,
+    packed_rva: int,
+    packed_size: int,
+    new_rva: int,
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> bytes:
+    """Parse the packed export directory and serialise it for *new_rva*."""
     end = packed_rva + packed_size
 
     def inside(rva: int, size: int) -> bool:
         return packed_rva <= rva and rva + size <= end
+
+    def poll(index: int) -> None:
+        if should_cancel is not None and not index & 0xFFF and should_cancel():
+            raise CancelledError("unpacking cancelled")
 
     raw = pe.read_rva(packed_rva, 40)
     name_rva = u32_at(raw, 12)
@@ -532,21 +589,24 @@ def _rebuild_exports(pe: PEImage, packed_rva: int, packed_size: int, new_rva: in
     addr_rva, names_rva, ords_rva = u32_at(raw, 28), u32_at(raw, 32), u32_at(raw, 36)
     if not name_rva or not inside(name_rva, 1):
         raise ParseError("bad export directory name RVA")
-    if nfuncs > 1 << 20 or nnames > 1 << 20:
+    if nfuncs > _MAX_EXPORTS or nnames > _MAX_EXPORTS:
         raise LimitError("export directory is too large")
     if not inside(addr_rva, 4 * nfuncs) or not inside(names_rva, 4 * nnames) or not inside(ords_rva, 2 * nnames):
         raise ParseError("export tables lie outside the export directory")
     dll_name = _packed_cstring(pe, name_rva)
-    functions = [u32_at(pe.read_rva(addr_rva, 4 * nfuncs), 4 * i) for i in range(nfuncs)]
+    table = pe.read_rva(addr_rva, 4 * nfuncs)
+    functions = [u32_at(table, 4 * i) for i in range(nfuncs)]
     name_ptrs = pe.read_rva(names_rva, 4 * nnames)
     names = []
     for i in range(nnames):
+        poll(i)
         rva = u32_at(name_ptrs, 4 * i)
         if not inside(rva, 1):
             raise ParseError("export name lies outside the export directory")
         names.append(_packed_cstring(pe, rva))
     forwarders: Dict[int, bytes] = {}
     for i, fp in enumerate(functions):
+        poll(i)
         if packed_rva <= fp < end:
             forwarders[i] = _packed_cstring(pe, fp)
     ordinals = pe.read_rva(ords_rva, 2 * nnames)
@@ -554,6 +614,9 @@ def _rebuild_exports(pe: PEImage, packed_rva: int, packed_size: int, new_rva: in
     namep = functionp + 4 * nfuncs
     ordinalp = namep + 4 * nnames
     enamep = ordinalp + 2 * nnames
+    total = enamep + len(dll_name) + 1 + sum(len(n) + 1 for n in names) + sum(len(f) + 1 for f in forwarders.values())
+    if new_rva + total > 0xFFFFFFFF:
+        raise ParseError("export directory RVA out of range")
     cursor = enamep + len(dll_name) + 1
     out = bytearray(raw)
     out[28:32] = (new_rva + functionp).to_bytes(4, "little")
@@ -609,12 +672,13 @@ class _ResDir:
 
 
 class _ResourceTree:
-    """Resource directory parsed from the packed file (``PeFile::Resource``)."""
+    """Resource directory parsed from the packed file."""
 
-    def __init__(self, pe: PEImage, rva: int, limit: int) -> None:
+    def __init__(self, pe: PEImage, rva: int, limit: int, monitor: Optional[Monitor] = None) -> None:
         self.pe = pe
         self.rva = rva
         self.limit = limit  # bytes readable from rva
+        self.monitor = monitor
         self.leaves: List[_ResLeaf] = []
         self.dsize = 0
         self.ssize = 0
@@ -630,6 +694,8 @@ class _ResourceTree:
         self.nodes += 1
         if self.nodes > _MAX_RES_NODES:
             raise LimitError("too many resource directory nodes")
+        if self.monitor is not None and not self.nodes & 0x3FF:
+            self.monitor.check()
         if level == 3:
             leaf = _ResLeaf(self._read(off, 16), type_id)
             self.leaves.append(leaf)
@@ -787,6 +853,7 @@ class _PEUnpacker:
 
         filtered_adler = _adler(payload)
         filter_id = self._unfilter(image, header, rvamin, exact)
+        self.monitor.check()
         self._check_u_adler(filtered_adler, image, payload[skip:])
 
         if not exact and self.pe.characteristics & RELOCS_STRIPPED:
@@ -814,17 +881,19 @@ class _PEUnpacker:
                     if dlls:
                         snapshot = bytes(image.data)
                         try:
-                            _restore_imports(image, dlls, imp_rva, inamespos, thunk, ord_mask, self.info.format == 21)
+                            _restore_imports(image, dlls, imp_rva, inamespos, thunk, ord_mask)
                             self.restored.append("imports")
                         except ParseError as exc:
                             image.data[:] = snapshot
                             self.msgs.note(f"import table could not be written back in place ({exc})")
                             fallback = True
+        self.monitor.check()
         # 2. relocations (consume [crelocs, big])
         res_extra = 0
         if not exact and header.directory(DIR_RESOURCE)[1] and self.pe.optional.directory(DIR_RESOURCE)[1]:
             res_extra = 2
         ext = self._relocs(image, header, payload, ext, end, res_extra, exact, exact_flags)
+        self.monitor.check()
         # 3. exports and resources (consume [icondir_count])
         if not exact:
             self._exports(image, header)
@@ -833,6 +902,7 @@ class _PEUnpacker:
                 self.msgs.note("the bound-import directory was cleared (it does not match the rebuilt imports)")
             header.set_directory(DIR_IAT, 0, 0)
             header.set_directory(DIR_BOUND_IMPORT, 0, 0)
+        self.monitor.check()
         data = None if fallback else self._write(image, header, table, osections, exact, gaps)
         if data is None:
             return self._generic(image, header, osections, imports, method, filter_id, payload)
@@ -863,8 +933,7 @@ class _PEUnpacker:
         if ph is None:
             if 0 <= start < stop:
                 guessed = guess_filter(
-                    bytes(image.data[start:stop]), start, self.pe.machine,
-                    stub_filter_hint(self._loader_code(), self.pe.machine),
+                    bytes(image.data[start:stop]), start, self.pe.machine, should_cancel=self.monitor.should_cancel
                 )
                 if guessed is not None:
                     fid, cto8, data = guessed
@@ -889,18 +958,12 @@ class _PEUnpacker:
         if start + opt.size_of_code > len(image.data):
             self.msgs.note("filtered code range extends past the payload; filtered the available part")
         try:
-            image.data[start:stop] = unfilter(bytes(image.data[start:stop]), fid, start, ph.filter_cto)
-        except FilterError as exc:
+            image.data[start:stop] = unfilter(
+                bytes(image.data[start:stop]), fid, start, ph.filter_cto, should_cancel=self.monitor.should_cancel
+            )
+        except (FilterError, LimitError) as exc:
             self.msgs.issue(f"filter {filter_name(fid)} could not be undone: {exc}")
         return fid
-
-    def _loader_code(self) -> bytes:
-        """The end of the second section, where the loader (with its unfilter loop) lives."""
-        secs = self.pe.sections
-        if len(secs) < 2 or not secs[1].raw_size:
-            return b""
-        end = min(len(self.buf), secs[1].raw_pointer + secs[1].raw_size)
-        return self.buf[max(secs[1].raw_pointer, end - 0x2000) : end]
 
     def _check_u_adler(self, filtered: int, image: _Image, tail: bytes) -> None:
         ph = self.ph
@@ -964,8 +1027,11 @@ class _PEUnpacker:
         width = bits // 8
         limit = len(image.data)
         try:
-            positions, pos = decode_relocs(image.data, crelocs, limit)
-            relocs: List[Tuple[int, int]] = []
+            positions, pos = decode_relocs(image.data, crelocs, limit, max_count=_MAX_RELOCS)
+            # decode_relocs returns strictly increasing positions: the last one is the highest.
+            if positions and image.rvamin + positions[-1] > 0xFFFFFFFF:
+                raise ParseError("relocations lie beyond 4 GiB")
+            small: List[Tuple[int, int]] = []
             if big & 6:
                 lists = [REL_LOW if big & 4 else REL_HIGH]
                 if big & 6 == 6:
@@ -978,30 +1044,34 @@ class _PEUnpacker:
                         pos += 4
                         if value == 0:
                             break
-                        relocs.append(((value + image.rvamin) & 0xFFFFFFFF, rtype))
+                        if len(positions) + len(small) >= _MAX_RELOCS:
+                            raise LimitError("too many relocations")
+                        small.append(((value + image.rvamin) & 0xFFFFFFFF, rtype))
             add = header.opt.image_base + image.rvamin
             mask = (1 << bits) - 1
-            for p in positions:
+            for index, p in enumerate(positions):
+                if not index & 0xFFFF:
+                    self.monitor.check()
                 if p + width > limit:
                     raise ParseError(f"relocation at 0x{p:x} lies outside the image")
                 raw = image.data[p : p + width]
                 value = int.from_bytes(raw, "big")  # undo the byte swap
                 image.data[p : p + width] = ((value + add) & mask).to_bytes(width, "little")
-                relocs.append(((image.rvamin + p) & 0xFFFFFFFF, REL_DIR64 if bits == 64 else REL_HIGHLOW))
         except ParseError as exc:
             self.msgs.issue(f"base relocations could not be decoded: {exc}")
             return ext
         if exact:
             self.restored.append("relocated pointers")
             return ext
-        table = build_reloc_table(relocs)
+        main_type = REL_DIR64 if bits == 64 else REL_HIGHLOW
+        table = build_reloc_table(small, (image.rvamin + p for p in positions), main_type)
         try:
             image.write(rva, table)
         except ParseError:
             self.msgs.issue("rebuilt relocation table does not fit at its original RVA")
             return ext
         header.set_directory(DIR_BASERELOC, rva, len(table))
-        self.restored.append(f"base relocations ({len(relocs)})")
+        self.restored.append(f"base relocations ({len(positions) + len(small)})")
         return ext
 
     def _exports(self, image: _Image, header: _Header) -> None:
@@ -1013,7 +1083,7 @@ class _PEUnpacker:
             self.msgs.issue("the export directory was not found in the packed file")
             return
         try:
-            blob = _rebuild_exports(self.pe, p_rva, p_size, o_rva)
+            blob = _rebuild_exports(self.pe, p_rva, p_size, o_rva, self.monitor.should_cancel)
             image.write(o_rva, blob)
         except ParseError as exc:
             self.msgs.issue(f"export directory not rebuilt: {exc}")
@@ -1036,15 +1106,27 @@ class _PEUnpacker:
             return ext
         limit = last.virtual_address + last.raw_size - p_rva
         try:
-            tree = _ResourceTree(self.pe, p_rva, limit)
-            for leaf in tree.leaves:
+            tree = _ResourceTree(self.pe, p_rva, limit, self.monitor)
+            # Leaves may share one data entry: copy each (offset, size) once, and
+            # never more resource data in total than twice the image size.
+            copied = set()
+            total = 0
+            for index, leaf in enumerate(tree.leaves):
+                if not index & 0xFF:
+                    self.monitor.check()
                 if leaf.offset > p_rva:
                     orig = u32_at(self.pe.read_rva(leaf.offset - 4, 4), 0)
                     leaf.newoffset = orig
                     size = align_up(leaf.size, 4)
                     if leaf.offset + size > last.virtual_address + last.raw_size:
                         raise ParseError("resource data lies outside the packed resource section")
-                    image.write(orig, self.pe.read_rva(leaf.offset, size))
+                    key = (leaf.offset, size)
+                    if key not in copied:
+                        copied.add(key)
+                        total += size
+                        if total > 2 * len(image.data):
+                            raise LimitError("resource data exceeds twice the image size")
+                        image.write(orig, self.pe.read_rva(leaf.offset, size))
                     if icondir_count and leaf.type_id == RT_GROUP_ICON:
                         image.put_uint(orig + 4, 2, icondir_count)
                         icondir_count = 0
@@ -1078,6 +1160,9 @@ class _PEUnpacker:
                 return None
             previous_end = s.virtual_address + (s.virtual_size or s.raw_size)
         overlay = self._overlay()
+        # The raw offsets and sizes come from the stored section table: every
+        # allocation below is checked against the output limit first.  The
+        # overlay is copied from the input, which is already size-limited.
         if exact:
             out = bytearray(stub) + header.blob + table
             gap_used = 0
@@ -1086,6 +1171,7 @@ class _PEUnpacker:
                     self.msgs.note("raw sections overlap")
                     return None
                 gap = s.raw_pointer - len(out)
+                self._check_size(s.raw_pointer + s.raw_size)
                 if gap > len(gaps) - gap_used:
                     self.msgs.note("exact-mode gap data is too short")
                     return None
@@ -1095,8 +1181,6 @@ class _PEUnpacker:
             out += overlay
             return bytes(out)
         headersize = align_up(len(stub) + len(header.blob) + len(table), fa)
-        if self.info.format == 21 and len(osections) > 1:
-            headersize = osections[1].raw_pointer
         header.set_u32(24 + 60, headersize)
         header.set_u32(24 + 64, 0)
         raw = [s for s in osections if s.raw_pointer]
@@ -1108,16 +1192,23 @@ class _PEUnpacker:
         if first < len(out):
             self.msgs.note("the first raw section overlaps the headers")
             return None
+        self._check_size(first)
         out += bytes(first - len(out))
         for s in raw:
             if len(out) != s.raw_pointer:
                 self.msgs.note("sections are not stored contiguously in section order")
                 return None
+            self._check_size(s.raw_pointer + align_up(s.raw_size, fa))
             out += self._section_bytes(image, s, align_up(s.raw_size, fa))
         out += overlay
         checksum_offset = len(stub) + 24 + 64
         out[checksum_offset : checksum_offset + 4] = pe_checksum(out, checksum_offset).to_bytes(4, "little")
         return bytes(out)
+
+    def _check_size(self, end: int) -> None:
+        """Refuse an output file that would end at *end* when that exceeds the output limit."""
+        if end > self.opts.max_output:
+            raise LimitError(f"unpacked file of {end} bytes exceeds the output limit of {self.opts.max_output} bytes")
 
     def _section_bytes(self, image: _Image, s: Section, size: int) -> bytes:
         off = s.virtual_address - image.rvamin
@@ -1193,4 +1284,6 @@ def unpack_pe(
     monitor: Optional[Monitor] = None,
 ) -> UnpackResult:
     """Unpack a UPX-packed PE file described by *info* (see the module docstring)."""
+    if info.format == FORMAT_ARM_PE:
+        raise UnsupportedError("Windows CE (arm/pe) files are not supported")
     return _PEUnpacker(as_bytes(buf), info, opts or UnpackOptions(), monitor or Monitor()).run()

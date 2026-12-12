@@ -32,11 +32,13 @@ from .elf import (
     parse_program_headers,
 )
 from .errors import LimitError, ParseError, TruncatedError
+from .nrv import MAX_OUTPUT
 from .reader import BytesLike, as_bytes
 
 __all__ = ["MAX_ELF_SIZE", "place_extents", "rebuild_elf"]
 
-MAX_ELF_SIZE = 1024 * 1024 * 1024
+#: Largest rebuilt file: the same cap as every decompressed buffer (256 MiB).
+MAX_ELF_SIZE = MAX_OUTPUT
 
 
 def place_extents(stream: bytes, header: ElfHeader, phdrs: List[ProgramHeader], max_size: int = MAX_ELF_SIZE) -> bytearray:

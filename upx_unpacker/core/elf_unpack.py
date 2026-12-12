@@ -1,6 +1,6 @@
 """Unpacking of UPX-packed ELF files.
 
-Packed file layout (``PackLinuxElf``, UPX 3.9x - 5.x)::
+Packed file layout (UPX 3.9x - 5.x)::
 
     packed Ehdr + Phdrs (+ an uncompressed prefix up to xct_off for shared libraries)
     l_info, p_info
@@ -19,13 +19,15 @@ program headers and belongs to the first PT_LOAD.  For every PT_LOAD, in
 program-header order, ``p_filesz`` bytes of the block stream are written at
 ``p_offset``; afterwards every gap (from the end of a PT_LOAD to the next
 PT_LOAD at or above it, or to the end of the file) is filled from the gap
-extents.  This mirrors ``PackLinuxElf{32,64}::unpack`` of the reference
-unpacker, so the output is byte-identical to ``upx -d`` for regular files.
+extents.  For regular files this reproduces the output of ``upx -d`` byte
+for byte.
 
 Shared libraries (a ``PT_DYNAMIC`` without ``DF_1_PIE``) keep the bytes below
 ``xct_off`` uncompressed; writable PT_LOADs are stored uncompressed and the
-stub is reached through a hijacked ``DT_INIT`` (or ``DT_INIT_ARRAY[0]``),
-whose original value is restored from the loader header words.
+stub is reached through a redirected ``DT_INIT``, whose original value is
+restored from the loader header words.  A library whose loader is reached
+through ``DT_INIT_ARRAY`` or ``DT_PREINIT_ARRAY`` instead is unpacked, but
+that redirection is not undone and the result is marked incomplete.
 
 The older whole-file stream formats (``linux/i386``, ``linux/sh386``,
 ``bsd/i386``, ``bsd/sh386``) are simply the concatenated blocks.
@@ -61,7 +63,6 @@ PF_X = 1
 PF_W = 2
 DT_NULL = 0
 DT_INIT = 12
-DT_SYMTAB = 6
 DT_INIT_ARRAY = 25
 DT_PREINIT_ARRAY = 32
 DT_FLAGS_1 = 0x6FFFFFFB
@@ -78,8 +79,8 @@ EM_RISCV = 243
 #: Largest block accepted when p_info's block size is missing or implausible.
 _MAX_BLOCKSIZE = 64 * 1024 * 1024
 _MAX_DYNAMIC = 1 << 16
-_RELATIVE = {EM_386: 8, EM_ARM: 23, EM_X86_64: 8, EM_AARCH64: 1027, EM_PPC64: 22, EM_RISCV: 3, EM_PPC: 22}
-_ABSOLUTE = {EM_386: 1, EM_ARM: 2, EM_X86_64: 1, EM_AARCH64: 257, EM_RISCV: 2}
+#: Occurrences of each expected size examined when the gap data is searched for.
+_MAX_GAP_HITS = 4096
 
 
 def _up4(value: int) -> int:
@@ -90,7 +91,7 @@ def load_gaps(phdrs: List[ProgramHeader], file_size: int) -> List[Tuple[int, int
     """Return ``(phdr_index, offset, size)`` of every gap extent, in phdr order.
 
     A gap runs from the end of a PT_LOAD to the lowest PT_LOAD that starts at
-    or above that end (or to *file_size*), like ``find_LOAD_gap``.
+    or above that end (or to *file_size*).
     """
     loads = [(i, p) for i, p in enumerate(phdrs) if p.p_type == PT_LOAD and p.p_filesz]
     gaps: List[Tuple[int, int, int]] = []
@@ -179,7 +180,7 @@ class _Stream:
             if b.ftid:
                 if is_supported_filter(b.ftid):
                     try:
-                        data = unfilter(data, b.ftid, 0, b.cto8)
+                        data = unfilter(data, b.ftid, 0, b.cto8, should_cancel=self.monitor.should_cancel)
                     except FilterError as exc:
                         self.msgs.issue(f"block at 0x{offset:x}: {exc}")
                     else:
@@ -362,11 +363,16 @@ class _ElfUnpacker:
             if 0 <= candidate and self._gap_block_ok(candidate, expected):
                 return candidate
         # Recovery: search forward for the first gap block (the loader size can vary).
+        # The real block follows the loader (a few KiB), so the search is capped.
         hits = []
         for size in expected:
             key = size.to_bytes(4, "big" if self.be else "little")
             hit = self.buf.find(key, pos)
-            while hit >= 0:
+            tries = 0
+            while hit >= 0 and tries < _MAX_GAP_HITS:
+                if not tries & 0xFF:
+                    self.monitor.check()
+                tries += 1
                 if self._gap_block_ok(hit, expected):
                     hits.append(hit)
                     break
@@ -583,7 +589,11 @@ class _ElfUnpacker:
                     f"restored DT_INIT = 0x{old_dtinit:x}" if old_dtinit else "removed the DT_INIT entry added by UPX"
                 )
             else:
-                self._restore_init_array(out, header, phdrs, entries, new_entries)
+                name = "DT_INIT_ARRAY" if tag == DT_INIT_ARRAY else "DT_PREINIT_ARRAY"
+                self.msgs.issue(
+                    f"the UPX loader is reached through {name}; restoring that entry is not supported, "
+                    "so the library still refers to the loader there"
+                )
             break
         for k, (tag, val) in enumerate(new_entries):
             pos = dyn_off + k * entry
@@ -591,61 +601,6 @@ class _ElfUnpacker:
                 break
             out[pos : pos + size] = tag.to_bytes(size, order)
             out[pos + size : pos + 2 * size] = (val & ((1 << (8 * size)) - 1)).to_bytes(size, order)
-
-    def _restore_init_array(
-        self,
-        out: bytearray,
-        header: ElfHeader,
-        phdrs: List[ProgramHeader],
-        entries: List[Tuple[int, int]],
-        new_entries: List[Tuple[int, int]],
-    ) -> None:
-        """Undo the DT_INIT_ARRAY[0] hook (relocation saved in dynsym[0], hint in DT_NULL.d_val)."""
-        null_index = next((k for k, (tag, _) in enumerate(entries) if tag == DT_NULL), None)
-        if null_index is None:
-            self.msgs.issue("DT_INIT_ARRAY hook not undone: the dynamic section has no DT_NULL")
-            return
-        rel_off = entries[null_index][1]
-        new_entries[null_index] = (DT_NULL, 0)
-        symtab = dict(entries).get(DT_SYMTAB)
-        is64, be = header.is64, header.big_endian
-        order = "big" if be else "little"
-        rel_size = 24 if is64 else 8
-        sym_size = 24 if is64 else 16
-        sym_off = _offset_of_va(phdrs, symtab) if symtab is not None else None
-        if not rel_off or sym_off is None or rel_off + rel_size > len(out) or sym_off + sym_size > len(out):
-            self.msgs.issue("DT_INIT_ARRAY hook not undone: the saved relocation could not be located")
-            return
-        sym = bytes(out[sym_off : sym_off + sym_size])
-        if is64:
-            r_va = int.from_bytes(sym[0:4], order)
-            r_info = int.from_bytes(sym[8:16], order)
-            r_addend = int.from_bytes(sym[16:24], order)
-            current = int.from_bytes(out[rel_off : rel_off + 8], order)
-        else:
-            r_va = int.from_bytes(sym[0:4], order)
-            r_info = int.from_bytes(sym[4:8], order)
-            r_addend = 0
-            current = int.from_bytes(out[rel_off : rel_off + 4], order)
-        if current != r_va:
-            self.msgs.issue("DT_INIT_ARRAY hook not undone: the saved relocation does not match")
-            return
-        slot = _offset_of_va(phdrs, r_va)
-        if is64:
-            out[rel_off + 8 : rel_off + 16] = r_info.to_bytes(8, order)
-            out[rel_off + 16 : rel_off + 24] = r_addend.to_bytes(8, order)
-            r_type = r_info & 0xFFFFFFFF
-            value = r_addend if r_type == _RELATIVE.get(header.e_machine) else 0
-        else:
-            out[rel_off + 4 : rel_off + 8] = r_info.to_bytes(4, order)
-            r_type = r_info & 0xFF
-            init_pos = self.packed.e_entry - 12
-            init_rva = u32_at(self.buf, init_pos, be) if 0 <= init_pos <= len(self.buf) - 4 else 0
-            value = init_rva if r_type == _RELATIVE.get(header.e_machine) else 0
-        out[sym_off : sym_off + sym_size] = bytes(sym_size)
-        if slot is not None and slot + (8 if is64 else 4) <= len(out):
-            out[slot : slot + (8 if is64 else 4)] = value.to_bytes(8 if is64 else 4, order)
-        self.msgs.note("restored the DT_INIT_ARRAY[0] relocation hooked by UPX")
 
     # -- whole-file streams -------------------------------------------------
     def unpack_stream(self) -> Tuple[bytearray, Optional[ElfHeader]]:

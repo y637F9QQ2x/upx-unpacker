@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .detect import UPXInfo
 from .filters import filter_name
@@ -24,7 +25,7 @@ CONFIDENCE_LEGEND = (
     "with wiped or damaged magic values; below 50% = only the section layout or names look like UPX."
 )
 
-_EVIDENCE = {
+_EVIDENCE: Mapping[str, str] = MappingProxyType({
     "packheader-magic": "PackHeader found (UPX! magic present)",
     "packheader-checksum-ok": "PackHeader checksum is valid",
     "packheader-checksum-mismatch": "PackHeader checksum does NOT match",
@@ -40,7 +41,28 @@ _EVIDENCE = {
     "l_info-checksum-ok": "loader checksum is valid",
     "first-block-is-elf-header": "first compressed block decompresses to an ELF header",
     "no-block-chain": "no compressed block chain was found",
-}
+})
+
+#: Characters that Markdown would interpret, backslash-escaped in names taken from the file.
+_MD_SPECIAL = "\\`*_[]<>|#"
+
+
+def _md(text: str, limit: int = 200) -> str:
+    """Render a name taken from the unpacked file as inert Markdown text.
+
+    Control characters become ``\\xNN``, Markdown punctuation is escaped and
+    the text is cut to *limit* characters (marked with ``...``).
+    """
+    parts = []
+    for char in text[:limit]:
+        code = ord(char)
+        if code < 0x20 or code == 0x7F:
+            parts.append(f"\\x{code:02x}")
+        elif char in _MD_SPECIAL:
+            parts.append("\\" + char)
+        else:
+            parts.append(char)
+    return "".join(parts) + ("..." if len(text) > limit else "")
 
 
 def _hex(value: Optional[int]) -> str:
@@ -179,7 +201,7 @@ def unpack_markdown(
     if path:
         lines.append(f"| Written to | `{path}` |")
     if result.sections:
-        lines.append(f"| Sections | {', '.join(result.sections)} |")
+        lines.append(f"| Sections | {', '.join(_md(name) for name in result.sections)} |")
     if annotations is not None:
         lines.append("\n## Changes to this view\n")
         lines.extend(_bullets(annotations))
@@ -187,7 +209,7 @@ def unpack_markdown(
         lines.append("\n## Imports\n")
         for entry in result.imports:
             lines.append(
-                f"- **{entry.dll}** ({len(entry.names)}): {', '.join(entry.names[:20])}"
+                f"- **{_md(entry.dll)}** ({len(entry.names)}): {', '.join(_md(name) for name in entry.names[:20])}"
                 + (" ..." if len(entry.names) > 20 else "")
             )
     lines.append("\n## Problems that affect the output\n")

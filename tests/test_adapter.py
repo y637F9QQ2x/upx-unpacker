@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
-import lzma
 import os
 
 import pytest
 
+import _elf_builder as eb
+import _pe_builder as pb
 import binaryninja as bn
-from _samples import elf_sample, packed_elf, packed_pe, pe_sample
+from _samples import code_bytes, elf_sample, packed_elf, packed_pe, pe_sample
 from upx_unpacker import bn_adapter as A
 from upx_unpacker.core.elf import parse_elf_header
-from upx_unpacker.core.errors import LimitError, NotPackedError
+from upx_unpacker.core.errors import CancelledError, LimitError, NotPackedError
 from upx_unpacker.core.unpack import unpack
 
 
@@ -54,6 +56,23 @@ def test_paths(plugin):
     assert A.default_output_path(pe_view(filename="")) is None
 
 
+def test_paths_recorded_on_another_os(plugin, tmp_path):
+    # A database created on Windows and opened elsewhere (or the other way round): the recorded
+    # input directory does not exist here, so the output goes next to the database.
+    view = pe_view(filename=str(tmp_path / "sample.exe.bndb"))
+    view.file.original_filename = "C:\\nonexistent-upx-dir\\sample.exe"
+    assert A.default_output_path(view) == os.path.join(str(tmp_path), "sample.unpacked.exe")
+    assert plugin._view_name(view) == "sample.exe"
+    posix = pe_view(filename=str(tmp_path / "tool.bndb"))
+    posix.file.original_filename = "/nonexistent-upx-dir/tool"
+    assert A.default_output_path(posix) == os.path.join(str(tmp_path), "tool.unpacked")
+    assert plugin._view_name(posix) == "tool"
+    # Neither directory exists: the recorded path is kept as it is.
+    gone = pe_view(filename="C:\\nonexistent-upx-dir\\db\\x.bndb")
+    gone.file.original_filename = "C:\\nonexistent-upx-dir\\x.dll"
+    assert A.default_output_path(gone) == "C:\\nonexistent-upx-dir\\x.unpacked.dll"
+
+
 def test_options_from_settings(plugin):
     opts = A.get_options()
     assert opts.max_output == 256 * 1024 * 1024 and opts.verify_checksums is False
@@ -61,6 +80,13 @@ def test_options_from_settings(plugin):
     bn.Settings().set_bool(A.SETTING_VERIFY, True)
     opts = A.get_options()
     assert opts.max_output == A.MAX_OUTPUT_MIB * 1024 * 1024 and opts.verify_checksums is True
+
+
+def test_output_limit_stays_within_the_suite_cap(plugin):
+    assert A.MAX_OUTPUT_MIB == 256
+    assert bn.Settings.schema[A.SETTING_MAX_OUTPUT]["maxValue"] == 256
+    bn.Settings().set_integer(A.SETTING_MAX_OUTPUT, 2048)
+    assert A.get_options().max_output == 256 * 1024 * 1024
 
 
 def test_options_without_registered_settings_use_defaults():
@@ -133,13 +159,20 @@ def test_annotate_detection_only_and_unmapped_oep():
     assert elf_sample(True, False).entry == result.oep < elf_view.start
 
 
-def corpus_bytes(name):
-    with open(os.path.join(os.path.dirname(__file__), "corpus", "samples", name + ".xz"), "rb") as handle:
-        return lzma.decompress(handle.read())
+@functools.lru_cache(maxsize=None)
+def packed_elf_at(base):
+    """``(original entry, packed file)``: an ELF linked at *base* (0: a PIE), packed at the same base like real UPX output."""
+    built = eb.build_elf(
+        [(code_bytes(31, 3000), eb.PF_R | eb.PF_X), (b"elf data " * 50, eb.PF_R | eb.PF_W)],
+        0x40,
+        base=base,
+        e_type=3 if base == 0 else 2,
+    )
+    return built.entry, eb.pack_elf(built.data, 8, filter_id=0x49, packed_base=base).data
 
 
 def elf_view(data, start, view_type="ELF"):
-    """A typed view mapping 1 MiB from *start* (enough to cover every corpus OEP)."""
+    """A typed view mapping 1 MiB from *start* (enough to cover the original entry points)."""
     return bn.make_view(data, view_type=view_type, start=start, mapped_size=0x100000)
 
 
@@ -155,31 +188,31 @@ def test_original_entry_address_for_rebased_and_raw_views():
 
 
 def test_original_entry_address_of_elf_views_follows_the_load_base():
-    exe = corpus_bytes("amd64_exec__5.3.1__nrv2d")
+    exe_entry, exe = packed_elf_at(0x400000)
     exe_result = unpack(exe)
-    assert exe_result.oep == 0x401050
-    assert A.original_entry_address(elf_view(exe, 0x400000), exe_result) == 0x401050
+    assert exe_result.oep == exe_entry and 0x400000 < exe_entry < 0x401000
+    assert A.original_entry_address(elf_view(exe, 0x400000), exe_result) == exe_entry
     # Rebased by +0x10000000: the OEP moves with the image.
-    assert A.original_entry_address(elf_view(exe, 0x10400000), exe_result) == 0x10401050
-    pie = corpus_bytes("amd64_pie__5.3.1__def")
+    assert A.original_entry_address(elf_view(exe, 0x10400000), exe_result) == 0x10000000 + exe_entry
+    pie_entry, pie = packed_elf_at(0)
     pie_result = unpack(pie)
-    assert pie_result.oep == 0x1060
-    assert A.original_entry_address(elf_view(pie, 0), pie_result) == 0x1060
-    # Binary Ninja 6 loads this PIE at 0x400000 (its ELF view starts there).
-    assert A.original_entry_address(elf_view(pie, 0x400000), pie_result) == 0x401060
-    assert A.original_entry_address(elf_view(pie, 0x555555554000), pie_result) == 0x555555555060
-    # In the Raw view 0x1060 is a valid *file offset*, but nothing is loaded there.
+    assert pie_result.oep == pie_entry and 0 < pie_entry < 0x1000
+    assert A.original_entry_address(elf_view(pie, 0), pie_result) == pie_entry
+    # Binary Ninja 6 loads a PIE at 0x400000 (its ELF view starts there).
+    assert A.original_entry_address(elf_view(pie, 0x400000), pie_result) == 0x400000 + pie_entry
+    assert A.original_entry_address(elf_view(pie, 0x555555554000), pie_result) == 0x555555554000 + pie_entry
+    # In the Raw view the OEP is a valid *file offset*, but nothing is loaded there.
     raw = elf_view(pie, 0, view_type="Raw")
-    assert raw.is_valid_offset(0x1060)
+    assert raw.is_valid_offset(pie_entry)
     assert A.original_entry_address(raw, pie_result) is None
     assert A.original_entry_address(elf_view(pie, 0, view_type="PE"), pie_result) is None
     # Rebased down to 0, and an OEP below the link base that would land at a negative address.
-    assert A.original_entry_address(elf_view(exe, 0), exe_result) == 0x1050
+    assert A.original_entry_address(elf_view(exe, 0), exe_result) == exe_entry - 0x400000
     assert A.original_entry_address(elf_view(exe, 0), dataclasses.replace(exe_result, oep=0x100)) is None
 
 
 def test_original_entry_address_needs_a_readable_elf_header():
-    exe = corpus_bytes("amd64_exec__5.3.1__nrv2d")
+    _, exe = packed_elf_at(0x400000)
     result = unpack(exe)
     broken = elf_view(b"ELF" + bytes(60), 0x400000)  # no class/encoding: unparsable header
     assert A.original_entry_address(broken, result) is None
@@ -204,17 +237,17 @@ def test_original_entry_address_needs_a_readable_elf_header():
 
 
 def test_mark_oep_in_a_raw_elf_view_reports_not_mapped():
-    pie = corpus_bytes("amd64_pie__5.3.1__def")
+    entry, pie = packed_elf_at(0)
     result = unpack(pie)
     raw = elf_view(pie, 0, view_type="Raw")
     note = A.annotate(raw, result.info, result)
     assert not note.oep_marked and note.oep_address is None
     assert "not mapped in this Raw view (only the ELF view has load addresses)" in note.oep_problem
-    assert not raw.get_comment_at(0x1060) and raw.get_symbol_at(0x1060) is None
+    assert not raw.get_comment_at(entry) and raw.get_symbol_at(entry) is None
     typed = elf_view(pie, 0x555555554000)
     note = A.annotate(typed, result.info, result)
-    assert note.oep_marked and note.oep_address == 0x555555555060
-    assert typed.get_symbol_at(0x555555555060).name == A.OEP_SYMBOL
+    assert note.oep_marked and note.oep_address == 0x555555554000 + entry
+    assert typed.get_symbol_at(0x555555554000 + entry).name == A.OEP_SYMBOL
 
     class Broken(bn.FakeBinaryView):
         def is_valid_offset(self, addr):
@@ -271,12 +304,18 @@ def test_load_state_tolerates_bad_metadata():
     assert A.load_state(view) is None
     view.store_metadata(A.STATE_KEY, {"version": A.STATE_VERSION, "detection": {}})
     assert A.load_state(view) == {"version": A.STATE_VERSION, "detection": {}}
+    view.store_metadata(A.STATE_KEY, "[" * 100000 + "]" * 100000)  # RecursionError in json.loads
+    assert A.load_state(view) is None
+    view.store_metadata(A.STATE_KEY, '{"version": 1, "pad": "' + "x" * (5 << 20) + '"}')  # far too large
+    assert A.load_state(view) is None
+    assert A.has_state(view) and not A.has_state(bn.FakeBinaryView(b"x"))
 
     class Exploding(bn.FakeBinaryView):
         def query_metadata(self, key):
             raise RuntimeError("corrupt database")
 
     assert A.load_state(Exploding(b"x")) is None
+    assert A.has_state(Exploding(b"x")) is False
 
 
 def test_write_output(tmp_path):
@@ -320,13 +359,31 @@ def test_transform_class():
 
 
 def test_transform_warns_about_a_guessed_filter():
-    with open(os.path.join(os.path.dirname(__file__), "corpus", "samples", "w32_exe.exe__5.3.1__f11.xz"), "rb") as handle:
-        packed = bytearray(lzma.decompress(handle.read()))
-    ph = A.detect_upx(bytes(packed)).packheader
-    packed[ph.offset : ph.offset + 32] = bytes(32)
-    out = A.make_transform_class()().decode(bytes(packed))
-    assert out == unpack(bytes(packed)).data
-    assert any("filter guessed from the code (0x11" in message for level, message in bn.logs if level == "warn")
+    packed = pb.pack_pe(pe_sample(False).data, 8, 0x26, strip_packheader=True).data
+    out = A.make_transform_class()().decode(packed)
+    assert out == unpack(packed).data == unpack(packed_pe(False, 8, 0x26).data).data
+    assert any("filter guessed from the code (0x26" in message for level, message in bn.logs if level == "warn")
+
+
+def test_transform_refuses_input_above_the_limit(plugin):
+    bn.Settings().set_integer(A.SETTING_MAX_OUTPUT, 1)
+    transform = A.make_transform_class()()
+    assert transform.decode(bytes(2 << 20)) is None
+    assert any("transform skipped" in message and A.SETTING_MAX_OUTPUT in message
+               for level, message in bn.logs if level == "warn")
+    packed = packed_pe(False, 8, 0x26).data
+    assert len(packed) < 1 << 20
+    assert transform.decode(packed) == unpack(packed).data
+
+
+def test_transform_cancellation_is_logged(monkeypatch):
+    def cancelled(*args, **kwargs):
+        raise CancelledError("stop")
+
+    monkeypatch.setattr(A, "unpack", cancelled)
+    assert A.make_transform_class()().decode(packed_pe(False, 8, 0x26).data) is None
+    assert any("transform cancelled" in message for _, message in bn.logs)
+    assert not any("crashed" in message for _, message in bn.logs)
 
 
 def test_transform_unavailable(monkeypatch):

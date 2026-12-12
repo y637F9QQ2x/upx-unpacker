@@ -1,21 +1,22 @@
 """Branch-filter tests.
 
-Known-answer vectors are derived by hand from the UPX filter definitions
-(scan order, resume position, field layout) and, for 0x53, taken from the
-reference implementation's own unit test; the real-world behaviour is checked
-end to end by ``test_corpus.py``.
+Known-answer vectors are derived by hand from the filter semantics described
+in ``upx_unpacker/core/filters.py`` (scan order, resume position, field
+layout); the real-world behaviour is checked end to end against real UPX
+output by the opt-in ``test_corpus.py``.
 """
 
 from __future__ import annotations
 
 import random
 import struct
+from types import MappingProxyType
 
 import pytest
 
 from _samples import code_bytes
 from upx_unpacker.core import filters as F
-from upx_unpacker.core.errors import FilterError, LimitError
+from upx_unpacker.core.errors import CancelledError, FilterError, LimitError
 
 NOP = b"\x90"
 
@@ -156,7 +157,8 @@ def test_cto_refuses_targets_beyond_24_bits():
 def test_size_bounds_leave_the_buffer_unchanged(monkeypatch):
     short = b"\xe8\x00\x00\x00\x00"  # below the 6-byte minimum
     assert F.unfilter(short, 0x11, 0x10) == short and F.apply_filter(short, 0x11, 0x10).calls == 0
-    monkeypatch.setitem(F._SPECS, 0x26, ("cto", 6, 16))
+    # The table is read-only (no module-level mutable state): patch it as a whole.
+    monkeypatch.setattr(F, "_SPECS", MappingProxyType({**F._SPECS, 0x26: ("cto", 6, 16)}))
     long = b"\xe8\x00\x00\x00\x00" + NOP * 12  # above the (patched) maximum
     assert F.unfilter(long, 0x26, 0, 0) == long
 
@@ -188,13 +190,14 @@ def test_guess_filter_recovers_x86_filters():
     assert F.guess_filter(NOP * 100, 0, 0x014C) is None  # too few calls
 
 
-def test_guess_filter_arm_and_arm64():
+def test_guess_filter_arm64_and_no_32_bit_arm():
     words = []
     for index in range(400):
         words.append(0xEB000000 | ((50 - index % 40) & 0xFFFFFF) if index % 3 == 0 else 0xE1A00000)
     arm = le_words(*words)
     filtered = F.apply_filter(arm, 0x50).data
-    assert F.guess_filter(filtered, 0, 0x01C0)[2] == arm
+    for machine in (0x01C0, 0x01C2, 0x01C4):  # Windows CE (arm/pe) files are not unpacked
+        assert F.guess_filter(filtered, 0, machine) is None
     a64 = le_words(*[(0x94000000 | ((40 - index % 30) & 0x03FFFFFF)) if index % 3 == 0 else 0xD503201F for index in range(400)])
     assert F.guess_filter(F.apply_filter(a64, 0x52).data, 0, 0xAA64)[2] == a64
 
@@ -227,14 +230,23 @@ def test_arm64_b_bl_known_vector():
     assert F.unfilter(expected, 0x52) == data
 
 
-@pytest.mark.parametrize("addvalue", [0, 0x1000, 0xFFFFFFF0])
-def test_arm64_enhanced_reference_vectors(addvalue):
-    # The reference implementation's "ARM64 enhanced filter conditional offsets" test.
-    data = le_words(0xD503201F, 0x94000002, 0x54000021, 0x34000044, 0x36000065, 0xD503201F)
+@pytest.mark.parametrize("addvalue,bl,b", [(0, 0x94000000, 0x14000015), (0x1000, 0x94001000, 0x14001015),
+                                           (0xFFFFFFF0, 0x97FFFFF0, 0x14000005)])
+def test_arm64_enhanced_known_vector(addvalue, bl, b):
+    # B/BL: imm26 += word index + addvalue; B.cond, CBZ/CBNZ: imm19 += word index;
+    # TBZ/TBNZ: imm14 += word index.  Worked out by hand for each word:
+    data = le_words(
+        0xD503201F,  # 0: NOP, untouched
+        0x97FFFFFF,  # 1: BL -1        -> imm26 = -1 + 1 + addvalue
+        0x540000A3,  # 2: B.cc +5      -> imm19 = 5 + 2 = 7  -> 0x540000E3
+        0xB4000101,  # 3: CBZ x1, +8   -> imm19 = 8 + 3 = 11 -> 0xB4000161
+        0x37080042,  # 4: TBNZ w2, +2  -> imm14 = 2 + 4 = 6  -> 0x370800C2
+        0x14000010,  # 5: B +16        -> imm26 = 16 + 5 + addvalue
+        0xD503201F,  # 6: NOP, untouched
+    )
     res = F.apply_filter(data, 0x53, addvalue)
-    words = struct.unpack("<6I", res.data)
-    assert words[1] == 0x94000000 | ((addvalue + 3) & 0x03FFFFFF)
-    assert words[2:5] == (0x54000061, 0x340000A4, 0x360000E5)
+    assert struct.unpack("<7I", res.data) == (0xD503201F, bl, 0x540000E3, 0xB4000161, 0x370800C2, b, 0xD503201F)
+    assert res.calls == 5
     assert F.unfilter(res.data, 0x53, addvalue) == data
 
 
@@ -351,97 +363,104 @@ def test_size_limit(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Loader-code hints (i386 PE files without a PackHeader)
+# Windowed scans (the GIL is never held over a whole large buffer)
 # ---------------------------------------------------------------------------
 
-# Pieces of the UPX i386 unfilter loop (stub/src/arch/i386/macros.S: cjt32 / ctok32).
-CALLTR00 = b"\xb9\x00\x10\x00\x00\x8a\x07\x47\x2c\xe8\x3c\x01\x77\xf7"  # mov ecx,n ; mov al,[edi] ; inc edi ; sub al,0xE8 ; cmp al,1 ; ja
-CALLTRE8 = b"\xb9\x00\x10\x00\x00\xb0\xe8\xf2\xae\x75\x10"  # mov ecx,n ; mov al,0xE8 ; repnz scasb ; jnz
-CALLTRE9 = b"\xb9\x00\x10\x00\x00\xb0\xe9\xf2\xae\x75\x10"  # mov ecx,n ; mov al,0xE9 ; repnz scasb ; jnz
+
+def _scan_samples():
+    """Code with CALL/JMP and many 0F|8x pairs, so opcodes and pairs straddle every window edge."""
+    rng = random.Random(77)
+    samples = []
+    for _ in range(40):
+        data = bytearray(code_bytes(rng.randrange(1 << 30), rng.randint(0, 600), call_ratio=rng.choice((0.05, 0.2, 0.4))))
+        for pos in range(1, len(data) - 1, rng.randint(3, 11)):
+            data[pos - 1], data[pos] = 0x0F, 0x80 + rng.randrange(16)
+        samples.append(bytes(data))
+    return samples
 
 
-def cleve(cto8):
-    return bytes((0x80, 0x3F, cto8, 0x75, 0xF0))  # cmp byte [edi], cto8 ; jnz
+def _scan_results(samples):
+    results = []
+    for data in samples:
+        for fid in sorted(F.SUPPORTED_FILTERS):
+            try:
+                results.append(F.apply_filter(data, fid, 0x1000))
+            except FilterError as exc:
+                results.append(str(exc))
+            for marker in (0, 0x11):
+                try:
+                    results.append(F.unfilter(data, fid, 0x1000, marker))
+                except FilterError as exc:
+                    results.append(str(exc))
+            if F.filter_kind(fid) in ("cto", "ctok", "ctojr"):
+                results.append(F.guess_cto8(data, fid))
+        for machine in (0x014C, 0x8664, 0xAA64):
+            for scan in (None, F._RE_CALL, F._RE_JMP, F._RE_JCC):
+                results.append(F._branch_score(data, machine, scan))
+            results.append(F.guess_filter(data, 0x400, machine))
+    return results
 
 
-def stub(*pieces):
-    return b"\x60\xbe\x00\x10\x40\x00" + b"\x90" * 7 + b"".join(pieces) + b"\x61\xe9\x00\x00\x00\x00"
+@pytest.mark.parametrize("window", [1, 2, 7])
+def test_windowed_scans_equal_the_unwindowed_scan(monkeypatch, window):
+    samples = _scan_samples()
+    expected = _scan_results(samples)  # every sample is shorter than the default window
+    monkeypatch.setattr(F, "_SCAN_WINDOW", window)
+    assert _scan_results(samples) == expected
 
 
-def test_stub_hint_reads_the_opcode_set_of_the_loop():
-    assert F.stub_filter_hint(stub(CALLTR00), 0x014C) == F.StubHint((0x16, 0x13), None, True)
-    assert F.stub_filter_hint(stub(CALLTRE8), 0x014C) == F.StubHint((0x14, 0x11), None, True)
-    assert F.stub_filter_hint(stub(CALLTRE9), 0x014C) == F.StubHint((0x15, 0x12), None, True)
-    assert F.stub_filter_hint(stub(CALLTR00, cleve(0x3A)), 0x014C) == F.StubHint((0x26,), 0x3A, True)
-    assert F.stub_filter_hint(stub(CALLTRE8, cleve(0x07)), 0x014C) == F.StubHint((0x24,), 0x07, True)
-    assert F.stub_filter_hint(stub(CALLTRE9, cleve(0x00)), 0x014C) == F.StubHint((0x25,), 0x00, True)
-    ctok = b"\x8b\x07\x2c\x11\x75\x08"  # mov eax,[edi] ; sub al,cto8 ; jnz
-    assert F.stub_filter_hint(stub(ctok), 0x014C) == F.StubHint((0x46,), 0x11, True)
-    assert F.stub_filter_hint(stub(ctok, b"\x80\x7f\xfe\x0f"), 0x014C) == F.StubHint((0x49,), 0x11, True)
+class _RecordingPattern:
+    """Stands in for a compiled scanner and records how many start positions each call spans."""
+
+    def __init__(self, pattern, spans):
+        self.pattern = pattern
+        self.spans = spans
+
+    def search(self, buf, pos, endpos):
+        self.spans.append(endpos - pos)
+        return self.pattern.search(buf, pos, endpos)
+
+    def finditer(self, buf, pos, endpos):
+        self.spans.append(endpos - pos)
+        return self.pattern.finditer(buf, pos, endpos)
 
 
-def test_stub_hint_without_a_recognised_loop():
-    # No CALL+JMP loop: 0x13/0x16 are ruled out, nothing is confirmed.
-    hint = F.stub_filter_hint(stub(), 0x014C)
-    assert hint.cto8 is None and not hint.confirmed
-    assert 0x13 not in hint.candidates and 0x16 not in hint.candidates
-    assert hint.candidates[:4] == (0x14, 0x11, 0x15, 0x12) and 0x26 in hint.candidates
-    both = F.stub_filter_hint(stub(CALLTRE8, CALLTRE9), 0x014C)  # ambiguous: treated as unrecognised
-    assert both == hint
-    marker_only = F.stub_filter_hint(stub(cleve(0x42)), 0x014C)
-    assert marker_only == F.StubHint((0x24, 0x25, 0x26), 0x42, False)
-    assert F.stub_filter_hint(b"", 0x014C) is None  # no loader code
-    assert F.stub_filter_hint(stub(CALLTR00), 0x8664) is None  # not an i386 file
-    assert F.stub_filter_hint(memoryview(stub(CALLTRE8)), 0x014C).candidates == (0x14, 0x11)
+def test_no_scan_spans_more_than_one_window(monkeypatch):
+    spans = []
+    for name in ("_RE_CALL", "_RE_JMP", "_RE_CALL_JMP", "_RE_JCC", "_RE_JCC_SWAPPED"):
+        monkeypatch.setattr(F, name, _RecordingPattern(getattr(F, name), spans))
+    monkeypatch.setattr(F, "_SCAN_WINDOW", 7)
+    for data in _scan_samples()[:10]:
+        for fid in (0x11, 0x16, 0x26, 0x49, 0x81, 0x83):
+            F.unfilter(data, fid, 0, 0)
+        F.apply_filter(data, 0x16, 0)
+        F.guess_cto8(data, 0x26)
+        F.guess_cto8(data, 0x83)
+        F.guess_filter(data, 0, 0x014C)
+        F._branch_score(data, 0x014C)
+    assert spans and max(spans) <= 7
 
 
-def test_guess_filter_tells_call_only_from_call_and_jump():
-    """The 0x11 / 0x13 confusion: both score alike, only the loader code tells them apart."""
-    code = code_bytes(11, 20000, call_ratio=0.1)
-    filtered = F.apply_filter(code, 0x11, 0x1000).data
-    hinted = F.guess_filter(filtered, 0x1000, 0x014C, F.stub_filter_hint(stub(CALLTRE8), 0x014C))
-    assert hinted == (0x11, 0, code)
-    unrecognised = F.guess_filter(filtered, 0x1000, 0x014C, F.stub_filter_hint(stub(), 0x014C))
-    assert unrecognised is not None and unrecognised[0] in (0x11, 0x14) and unrecognised[2] == code
-    both = F.apply_filter(code, 0x13, 0x1000).data
-    assert F.guess_filter(both, 0x1000, 0x014C, F.stub_filter_hint(stub(CALLTR00), 0x014C)) == (0x13, 0, code)
+@pytest.mark.parametrize("fid", [0x11, 0x26, 0x49, 0x83])
+def test_scans_poll_cancellation_between_windows(monkeypatch, fid):
+    monkeypatch.setattr(F, "_SCAN_WINDOW", 7)
+    no_opcode = NOP * 21  # three windows without a match
+    assert F.unfilter(no_opcode, fid, 0, 0, should_cancel=lambda: False) == no_opcode
+    with pytest.raises(CancelledError):
+        F.unfilter(no_opcode, fid, 0, 0, should_cancel=lambda: True)
 
 
-def test_guess_filter_scores_only_the_opcode_the_candidates_convert():
-    # Few JMPs among many CALLs: 0x12 barely moves the combined score.
-    code = bytearray(code_bytes(12, 12000, call_ratio=0.08, jumps=False))
-    for index in range(10):  # ten JMPs to targets inside the code
-        at = 600 + index * 1100
-        code[at : at + 5] = b"\xe9" + ((2000 - (at + 5)) & 0xFFFFFFFF).to_bytes(4, "little")
-    code = bytes(code)
-    filtered = F.apply_filter(code, 0x12, 0x400).data
-    assert F._score_scan((0x12, 0x15)) is F._RE_JMP
-    assert F._score_scan((0x11, 0x14, 0x24)) is F._RE_CALL
-    assert F._score_scan((0x11, 0x12)) is F._RE_CALL_JMP
-    assert F._score_scan(()) is F._RE_CALL_JMP
-    confirmed = F.StubHint((0x15, 0x12), None, True)
-    assert F.guess_filter(filtered, 0x400, 0x014C, confirmed) == (0x12, 0, code)
-    # Without a recognised loop ten jumps are too few to trust.
-    assert F.guess_filter(filtered, 0x400, 0x014C, confirmed._replace(confirmed=False)) is None
-    # A confirmed pair still needs enough branches and a real improvement.
-    assert F.guess_filter(NOP * 64 + filtered[:40], 0, 0x014C, confirmed) is None
-    assert F.guess_filter(code, 0x400, 0x014C, confirmed) is None  # already unfiltered
-
-
-def test_guess_filter_applies_a_single_confirmed_candidate_directly():
-    code = code_bytes(13, 4000, call_ratio=0.1)
-    res = F.apply_filter(code, 0x25, 0x200)
-    assert F.guess_filter(res.data, 0x200, 0x014C, F.StubHint((0x25,), res.cto8, True)) == (0x25, res.cto8, code)
-    # No branches at all: the loader's loop runs anyway, so the result is the same.
-    assert F.guess_filter(NOP * 40, 0, 0x014C, F.StubHint((0x24,), 0x10, True)) == (0x24, 0x10, NOP * 40)
-    ct32 = F.apply_filter(code, 0x11, 0x200).data
-    assert F.guess_filter(ct32, 0x200, 0x014C, F.StubHint((0x11,), None, True)) == (0x11, 0, code)
-    # A marker filter without a known marker is scored (and its marker estimated) instead.
-    guessed = F.guess_filter(res.data, 0x200, 0x014C, F.StubHint((0x25,), None, True))
-    assert guessed is not None and guessed[2] == code
-    # Candidates that do not exist for the machine leave nothing to try.
-    assert F.guess_filter(res.data, 0x200, 0x014C, F.StubHint((0x52,), None, True)) is None
-    assert F.guess_filter(res.data, 0x200, 0x014C, F.StubHint((), None, False)) is None
+def test_long_filter_loops_poll_cancellation():
+    words = struct.pack("<I", 0x94000000) * 0x20000  # 128K ARM64 BL instructions
+    for fid in (0x50, 0x52, 0x53, 0x55, 0xD0):
+        with pytest.raises(CancelledError):
+            F.unfilter(words, fid, 0, 0, should_cancel=lambda: True)
+    calls = b"\xe8\x00\x00\x00\x00" * 0x14000  # 80K CALLs
+    with pytest.raises(CancelledError):
+        F.guess_filter(calls, 0, 0x014C, should_cancel=lambda: True)
+    with pytest.raises(CancelledError):
+        F.guess_cto8(calls, 0x26, should_cancel=lambda: True)
+    assert F.guess_cto8(calls, 0x26, should_cancel=lambda: False) == 0
 
 
 def test_guess_filter_skips_marker_candidates_without_their_opcode():
@@ -453,4 +472,15 @@ def test_guess_filter_skips_marker_candidates_without_their_opcode():
     code = bytes(code)
     filtered = F.apply_filter(code, 0x12, 0).data
     assert F.guess_cto8(filtered, 0x24) is None
-    assert F.guess_filter(filtered, 0, 0x014C, F.StubHint((0x24, 0x12), None, False)) == (0x12, 0, code)
+    guessed = F.guess_filter(filtered, 0, 0x014C)
+    assert guessed is not None and guessed[0] in (0x12, 0x15, 0x16, 0x13) and guessed[2] == code
+
+
+def test_guess_filter_cannot_tell_call_only_from_call_and_jump():
+    """0x11 (CALL only) and 0x13 (CALL and JMP) score alike; the result is a guess either way."""
+    code = code_bytes(11, 20000, call_ratio=0.1)
+    filtered = F.apply_filter(code, 0x11, 0x1000).data
+    guessed = F.guess_filter(filtered, 0x1000, 0x014C)
+    assert guessed is not None and guessed[0] in (0x11, 0x13, 0x14, 0x16)
+    both = F.apply_filter(code, 0x13, 0x1000).data
+    assert F.guess_filter(both, 0x1000, 0x014C)[2] == code

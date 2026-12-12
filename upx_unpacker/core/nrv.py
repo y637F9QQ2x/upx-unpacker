@@ -1,7 +1,9 @@
-"""Clean-room NRV2B / NRV2D / NRV2E decompressors.
+"""NRV2B / NRV2D / NRV2E decompressors (UPX ``b_method`` values 2-10).
 
-Written from the publicly documented bit-stream format of the NRV family
-(as used by UPX ``b_method`` values 2-10); no UCL or UPX source code was used.
+An independent Python implementation of the decoding side of these
+bit-stream formats, which come from Markus F.X.J. Oberhumer's UCL library.
+No UCL or UPX code is used; the stream model it implements is described
+below.
 
 Stream model
 ------------
@@ -43,7 +45,8 @@ corrupt or truncated stream always terminates with a
 
 from __future__ import annotations
 
-from typing import Callable, Optional, Tuple
+from types import MappingProxyType
+from typing import Callable, Mapping, Optional, Tuple
 
 from .errors import CancelledError, DecompressionError, LimitError, TruncatedError
 from .reader import BytesLike, as_bytes
@@ -67,7 +70,7 @@ VARIANTS = ("2b", "2d", "2e")
 BIT_WIDTHS = (8, 16, 32)
 
 #: Offsets above this value make every match one byte longer.
-FAR_THRESHOLD = {"2b": 0xD00, "2d": 0x500, "2e": 0x500}
+FAR_THRESHOLD: Mapping[str, int] = MappingProxyType({"2b": 0xD00, "2d": 0x500, "2e": 0x500})
 
 _EOF_RAW = 0xFFFFFFFF
 #: Largest legal offset prefix: (0xFFFFFF << 8 | 0xFF) == _EOF_RAW needs 0xFFFFFF + 3.

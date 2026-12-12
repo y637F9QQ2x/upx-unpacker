@@ -15,14 +15,20 @@ Method numbers follow the public UPX container format:
 LZMA and DEFLATE are handled with the standard-library :mod:`lzma` and
 :mod:`zlib` modules under the same output caps as the NRV decoders.  LZMA
 streams with ``lc + lp > 4`` (which liblzma refuses) are decoded by the
-pure-Python decoder in :mod:`.lzma_py`.
+pure-Python decoder in :mod:`.lzma_py`, as is every LZMA stream on Python
+builds without the optional ``_lzma`` extension.
 """
 
 from __future__ import annotations
 
-import lzma
 import zlib
-from typing import Callable, Dict, Optional, Tuple
+from types import MappingProxyType
+from typing import Callable, Mapping, Optional, Tuple
+
+try:
+    import lzma
+except ImportError:  # pragma: no cover - depends on the Python build
+    lzma = None  # type: ignore[assignment]
 
 from .errors import DecompressionError, LimitError, UnsupportedError
 from .lzma_py import lzma1_decompress
@@ -62,7 +68,7 @@ METHOD_LZMA = 14
 METHOD_DEFLATE = 15
 
 #: method -> (NRV variant, bit-buffer width)
-NRV_METHODS: Dict[int, Tuple[str, int]] = {
+NRV_METHODS: Mapping[int, Tuple[str, int]] = MappingProxyType({
     METHOD_NRV2B_LE32: ("2b", 32),
     METHOD_NRV2B_8: ("2b", 8),
     METHOD_NRV2B_LE16: ("2b", 16),
@@ -72,9 +78,9 @@ NRV_METHODS: Dict[int, Tuple[str, int]] = {
     METHOD_NRV2E_LE32: ("2e", 32),
     METHOD_NRV2E_8: ("2e", 8),
     METHOD_NRV2E_LE16: ("2e", 16),
-}
+})
 
-METHOD_NAMES: Dict[int, str] = {
+METHOD_NAMES: Mapping[int, str] = MappingProxyType({
     2: "NRV2B_LE32",
     3: "NRV2B_8",
     4: "NRV2B_LE16",
@@ -91,7 +97,7 @@ METHOD_NAMES: Dict[int, str] = {
     15: "DEFLATE",
     16: "ZSTD",
     17: "BZIP2",
-}
+})
 
 SUPPORTED_METHODS = frozenset(NRV_METHODS) | {METHOD_LZMA, METHOD_DEFLATE}
 
@@ -192,7 +198,7 @@ def lzma_decompress_upx(
     _check_size(dst_size, max_output)
     data = as_bytes(src)
     lc, lp, pb = lzma_properties(data)
-    if lc + lp > 4:
+    if lc + lp > 4 or lzma is None:
         try:
             out = lzma1_decompress(
                 data, dst_size, lc, lp, pb, offset=2, should_cancel=should_cancel, partial=not exact
@@ -224,6 +230,8 @@ def lzma_compress_upx(data: BytesLike, *, lc: int = 3, lp: int = 0, pb: int = 2)
 
     Only ``lc + lp <= 4`` can be produced (a liblzma restriction).
     """
+    if lzma is None:
+        raise UnsupportedError("the lzma module is not available")
     if not (0 <= lc <= 8 and 0 <= lp <= 4 and 0 <= pb <= 4 and lc + lp <= 4):
         raise ValueError("invalid LZMA lc/lp/pb")
     raw = as_bytes(data)
@@ -236,18 +244,25 @@ def lzma_compress_upx(data: BytesLike, *, lc: int = 3, lp: int = 0, pb: int = 2)
 
 
 def deflate_decompress(src: BytesLike, dst_size: int, *, max_output: int = MAX_OUTPUT) -> bytes:
-    """Decode a raw deflate stream (method 15) that must yield *dst_size* bytes."""
+    """Decode a raw deflate stream (method 15) that must yield exactly *dst_size* bytes.
+
+    A stream that holds more data than that is rejected, as ``upx -d`` does.
+    """
     _check_size(dst_size, max_output)
     data = as_bytes(src)
     try:
         decoder = zlib.decompressobj(-15)
         out = decoder.decompress(data, dst_size) if dst_size else decoder.decompress(data, 1)
+        if len(out) != dst_size:
+            raise DecompressionError(f"deflate stream produced {len(out)} bytes, expected {dst_size}")
+        # Output stopped at max_length: one more byte means the stream is longer than
+        # declared; a correct stream only has its end-of-block code left to process.
+        if dst_size and not decoder.eof and decoder.decompress(decoder.unconsumed_tail, 1):
+            raise DecompressionError(f"deflate stream holds more than {dst_size} bytes")
     except zlib.error as exc:
         raise DecompressionError(f"corrupt deflate stream: {exc}") from None
     except MemoryError:
         raise LimitError("not enough memory for deflate output") from None
-    if len(out) != dst_size:
-        raise DecompressionError(f"deflate stream produced {len(out)} bytes, expected {dst_size}")
     return out
 
 

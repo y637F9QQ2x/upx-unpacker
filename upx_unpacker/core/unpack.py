@@ -2,8 +2,8 @@
 
 :func:`unpack` detects the container (unless a :class:`~.detect.UPXInfo` is
 given) and dispatches to :mod:`.pe_unpack` or :mod:`.elf_unpack`, which
-mirror the restore steps of the reference unpacker; see those modules for the
-payload layouts.  Every fidelity-affecting problem is recorded in
+reproduce the output of ``upx -d``; see those modules for the payload
+layouts.  Every fidelity-affecting problem is recorded in
 :attr:`UnpackResult.issues` (and therefore :attr:`UnpackResult.complete` is
 False); informational messages go to :attr:`UnpackResult.notes`.  Both are
 also listed, in order, in :attr:`UnpackResult.warnings`.
@@ -40,7 +40,7 @@ def unpack(
     buf = as_bytes(data)
     opts = options or UnpackOptions()
     if info is None:
-        info = detect_upx(buf)
+        info = detect_upx(buf, should_cancel=should_cancel)
     if info is None:
         raise NotPackedError("no UPX structures were found")
     monitor = Monitor(should_cancel, progress)

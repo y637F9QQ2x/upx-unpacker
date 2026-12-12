@@ -109,7 +109,8 @@ def is_valid_packed(bv: Any) -> bool:
 
 
 def is_valid_clear(bv: Any) -> bool:
-    return is_valid(bv) and adapter.load_state(bv) is not None
+    """Views in which this plugin stored metadata (also unreadable metadata, so it can be removed)."""
+    return is_valid(bv) and adapter.has_state(bv)
 
 
 def _ui() -> bool:
@@ -159,7 +160,7 @@ def _on_main_thread(func: Callable[[], Any]) -> None:
 
 def _view_name(bv: Any) -> str:
     path = adapter.source_path(bv)
-    return os.path.basename(path) if path else ""
+    return adapter._split_name(path) if path else ""
 
 
 class UnpackTask(binaryninja.BackgroundTaskThread):
@@ -212,7 +213,7 @@ class UnpackTask(binaryninja.BackgroundTaskThread):
         name = _view_name(self.bv)
         if self.mode == MODE_DETECT:
             self.progress = f"{TITLE}: {self.label} - scanning for UPX structures"
-            self.info = adapter.detect_view(self.bv)
+            self.info = adapter.detect_view(self.bv, should_cancel=self._should_cancel)
             if self.info is not None:
                 adapter.remember_detection(self.bv)  # even heavily tampered files get the unpack commands
             title = f"UPX detection - {name}" if name else "UPX detection"

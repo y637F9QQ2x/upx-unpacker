@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from types import MappingProxyType
+from typing import List, Mapping, Optional, Tuple
 
 from .errors import LimitError, ParseError
 from .reader import BytesLike, as_bytes, check_range, u16_at, u32_at, u64_at
@@ -38,9 +39,9 @@ PT_PHDR = 6
 MAX_PHNUM = 1024
 #: Clears the offset inside a 4 KiB page (ELF images are loaded and rebased in whole pages).
 PAGE_MASK = ~0xFFF
-EHDR_SIZE = {False: 52, True: 64}
-PHDR_SIZE = {False: 32, True: 56}
-SHDR_SIZE = {False: 40, True: 64}
+EHDR_SIZE: Mapping[bool, int] = MappingProxyType({False: 52, True: 64})
+PHDR_SIZE: Mapping[bool, int] = MappingProxyType({False: 32, True: 56})
+SHDR_SIZE: Mapping[bool, int] = MappingProxyType({False: 40, True: 64})
 
 
 @dataclass(frozen=True)

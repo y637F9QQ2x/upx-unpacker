@@ -175,15 +175,37 @@ def test_progress_is_reported_in_bytes():
 
 
 @pytest.mark.parametrize("is64,be", [(True, False), (False, False), (True, True), (False, True)])
-@pytest.mark.parametrize("init_array", [False, True])
 @pytest.mark.parametrize("code_size", [0x1800, 0x1804])  # with and without the zero word before d_info
-def test_shared_library_round_trip(is64, be, init_array, code_size):
-    lib = eb.build_shlib(is64=is64, big_endian=be, init_array=init_array, code_size=code_size)
+def test_shared_library_round_trip(is64, be, code_size):
+    lib = eb.build_shlib(is64=is64, big_endian=be, code_size=code_size)
     result = unpack(eb.pack_shlib(lib).data)
     assert result.data == lib.data and result.complete
     assert result.restored == ["shared library layout"]
-    expected = "restored the DT_INIT_ARRAY[0] relocation" if init_array else "restored DT_INIT = 0x1020"
-    assert any(expected in note for note in result.notes)
+    assert any("restored DT_INIT = 0x1020" in note for note in result.notes)
+
+
+@pytest.mark.parametrize("is64,be", [(True, False), (False, True)])
+def test_shared_library_reached_through_init_array_is_incomplete(is64, be):
+    lib = eb.build_shlib(is64=is64, big_endian=be, init_array=True)
+    result = unpack(eb.pack_shlib(lib).data)
+    assert not result.complete
+    assert result.issues == [
+        "the UPX loader is reached through DT_INIT_ARRAY; restoring that entry is not supported, "
+        "so the library still refers to the loader there"
+    ]
+    # Everything else is restored: the only difference is the redirected DT_INIT_ARRAY[0] slot.
+    diffs = [index for index, (a, b) in enumerate(zip(result.data, lib.data)) if a != b]
+    assert len(result.data) == len(lib.data) and diffs and diffs[-1] - diffs[0] < (8 if is64 else 4)
+
+
+def test_shared_library_reached_through_preinit_array_is_incomplete():
+    lib = eb.build_shlib(init_array=True)
+    packed = eb.pack_shlib(lib).data
+    tag = struct.pack("<QQ", eb.DT_INIT_ARRAY, eb.DYN_VA)
+    assert packed.count(tag) == 1
+    preinit = packed.replace(tag, struct.pack("<QQ", 32, eb.DYN_VA))  # DT_PREINIT_ARRAY
+    result = unpack(preinit)
+    assert any(issue.startswith("the UPX loader is reached through DT_PREINIT_ARRAY") for issue in result.issues)
 
 
 def test_shared_library_old_style_first_block():
@@ -211,14 +233,6 @@ def test_android_shared_libraries_are_rejected():
         unpack(eb.pack_shlib(lib, asl_bit=True).data)
     with pytest.raises(UnsupportedError, match="android-shlib"):
         unpack(eb.pack_shlib(lib, android=True).data)
-
-
-def test_init_array_restore_problems_are_issues():
-    lib = eb.build_shlib(init_array=True)
-    mismatch = unpack(eb.pack_shlib(lib, mismatched_rela=True).data)
-    assert any("does not match" in issue for issue in mismatch.issues)
-    no_null = unpack(eb.pack_shlib(lib, no_null=True).data)
-    assert any("has no DT_NULL" in issue for issue in no_null.issues)
 
 
 def test_pie_with_df_1_pie_is_not_a_shared_library():

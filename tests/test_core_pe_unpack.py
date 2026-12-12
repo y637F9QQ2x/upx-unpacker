@@ -2,27 +2,21 @@
 
 from __future__ import annotations
 
+import random
 import struct
 
 import pytest
 
 import _pe_builder as pb
-from _corpus import BY_NAME, load, normalized_hash
-from _samples import packed_pe, pe_sample
+from _samples import IMPORTS, packed_pe, pe_sample, pe_with_relocs
+from upx_unpacker.core import filters as F
 from upx_unpacker.core import pe as P
 from upx_unpacker.core import pe_unpack as PU
 from upx_unpacker.core.detect import detect_upx
-from upx_unpacker.core.errors import LimitError, ParseError, TruncatedError
-from upx_unpacker.core.filters import stub_filter_hint
+from upx_unpacker.core.errors import CancelledError, LimitError, ParseError, TruncatedError, UnsupportedError
 from upx_unpacker.core.report import unpack_status
-from upx_unpacker.core.results import Messages, Monitor
+from upx_unpacker.core.results import Messages
 from upx_unpacker.core.unpack import UnpackOptions, unpack
-
-CORPUS = BY_NAME
-
-
-def corpus(name):
-    return load(CORPUS[name])
 
 
 # ---------------------------------------------------------------------------
@@ -62,21 +56,104 @@ def test_build_reloc_table_matches_the_pe_format():
     assert PU.build_reloc_table([]) == b""
 
 
-def test_relocation_rebuild_on_real_files_matches_the_original():
-    for name in ("w32_exe.exe__5.3.1__def", "w64_dll.dll__4.2.4__nrv2d"):
-        result = unpack(corpus(name))
-        img = P.parse_pe(result.data)
-        rva, size = img.optional.directory(P.DIR_BASERELOC)
-        table = img.read_rva(rva, size)
-        assert size == len(table) and struct.unpack_from("<I", table, 4)[0] <= size
-        assert any(r.startswith("base relocations") for r in result.restored)
+def test_build_reloc_table_with_a_separate_main_list_is_identical():
+    rng = random.Random(7)
+    for _ in range(300):
+        small = [(rng.randrange(1 << 20), rng.choice((PU.REL_HIGH, PU.REL_LOW))) for _ in range(rng.randrange(40))]
+        main = sorted({rng.randrange(1 << 20) for _ in range(rng.randrange(60))})
+        main_type = rng.choice((PU.REL_HIGHLOW, PU.REL_DIR64))
+        expected = PU.build_reloc_table(small + [(rva, main_type) for rva in main])
+        assert PU.build_reloc_table(small, main=main, main_type=main_type) == expected
+        assert PU.build_reloc_table(small, iter(main), main_type) == expected  # a generator works too
+    assert PU.build_reloc_table([], main=[0x1004, 0x1008]) == struct.pack("<IIHH", 0x1000, 12, 0x3004, 0x3008)
+
+
+def test_decode_relocs_count_limit():
+    stream = b"\x04" * 9 + b"\x00"
+    assert PU.decode_relocs(stream, 0, 0x100, max_count=9)[0] == list(range(0, 36, 4))
+    with pytest.raises(LimitError, match="too many relocations"):
+        PU.decode_relocs(stream, 0, 0x100, max_count=8)
+
+
+@pytest.mark.parametrize("is64", [False, True])
+@pytest.mark.parametrize("filter_id", [0, 0x26, 0x49])
+def test_relocations_are_restored_and_the_table_rebuilt(is64, filter_id):
+    built, fixups = pe_with_relocs(is64)
+    packed = pb.pack_pe(built.data, 8, filter_id, relocs=fixups)
+    result = unpack(packed.data)
+    assert result.complete and result.reference_layout, result.issues
+    assert f"base relocations ({len(fixups)})" in result.restored
+    img = P.parse_pe(result.data)
+    original = P.parse_pe(built.data)
+    for name, rva, data, _, _ in built.sections:
+        assert img.read_rva(rva, len(data)) == data, name  # pointers and the .reloc table as in the original
+    assert img.optional.directory(P.DIR_BASERELOC) == original.optional.directory(P.DIR_BASERELOC)
+    table = img.read_rva(*img.optional.directory(P.DIR_BASERELOC))
+    assert table == pb.reloc_table(fixups, is64)
+
+
+@pytest.mark.parametrize("is64,filter_id", [(False, 0x26), (True, 0x49)])
+def test_exact_layout_gives_back_the_original_file(is64, filter_id):
+    original = pe_sample(is64).data
+    packed = pb.pack_pe(original, 8, filter_id, exact=True)
+    result = unpack(packed.data)
+    assert result.info.version == PU.PE_EXACT_VERSION and result.reference_layout
+    assert result.complete and result.data == original
+    # Without the PackHeader the --exact metadata is recognised from the payload itself.
+    data = bytearray(packed.data)
+    data[packed.packheader_offset : packed.packheader_offset + 32] = bytes(32)
+    probed = unpack(bytes(data))
+    assert "the payload carries --exact metadata" in probed.notes
+    assert probed.data == original and probed.filter_id == filter_id and probed.filter_guessed
+
+
+def test_exact_layout_problems_fall_back_or_are_rejected():
+    original = pe_sample(False).data
+    short_gaps = pb.pack_pe(original, 8, 0x26, exact=True, payload_hook=_exact_gap_hook(-4)).data
+    result = unpack(short_gaps)
+    assert not result.reference_layout and any("gap data is too short" in note for note in result.notes)
+    with pytest.raises(ParseError, match="exact-mode metadata"):
+        unpack(pb.pack_pe(original, 8, 0x26, exact=True, payload_hook=_exact_flags_hook(0x80)).data)
+
+
+def _exact_gap_hook(delta):
+    """Shrink the stored gap data by *delta* bytes (negative: shorter) while keeping the trailer consistent."""
+
+    def hook(obuf, ctx):
+        end = len(obuf) - 4  # the extra-information offset comes last
+        flags, gap_size = struct.unpack_from("<II", obuf, end - 8)
+        start = end - 8 - gap_size
+        gaps, tail = bytes(obuf[start : start + gap_size + delta]), bytes(obuf[end:])
+        del obuf[start:]
+        obuf += gaps + struct.pack("<II", flags, len(gaps)) + tail
+
+    return hook
+
+
+def _exact_flags_hook(flags):
+    def hook(obuf, ctx):
+        struct.pack_into("<I", obuf, len(obuf) - 12, flags)
+
+    return hook
+
+
+def test_relocation_stream_with_far_deltas():
+    positions = [0x10, 0x10 + 0xEF, 0x10 + 0xEF + 0xF0, 0x10 + 0xEF + 0xF0 + 0x123456]
+    stream = pb.encode_reloc_stream(positions)
+    assert PU.decode_relocs(stream, 0, 1 << 24) == (positions, len(stream))
 
 
 def test_stripped_relocations_stay_stripped():
-    result = unpack(corpus("w32_fixed.exe__4.2.4__def"))
+    built, _ = pe_with_relocs(False)
+    original = bytearray(built.data)
+    lfanew = struct.unpack_from("<I", original, 0x3C)[0]
+    flags = struct.unpack_from("<H", original, lfanew + 22)[0]
+    struct.pack_into("<H", original, lfanew + 22, flags | PU.RELOCS_STRIPPED)
+    result = unpack(pb.pack_pe(bytes(original), 8, 0x26).data)  # no relocation stream in the payload
     img = P.parse_pe(result.data)
     assert img.optional.directory(P.DIR_BASERELOC) == (0, 0)
     assert img.characteristics & PU.RELOCS_STRIPPED
+    assert any("stripped when the file was packed" in note for note in result.notes) and result.complete
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +272,13 @@ def test_export_rebuild_relocates_every_table():
     img4 = P.parse_pe(pb.build_pe([(".edata", bytes(stray).ljust(0x200, b"\x00"), pb.DATA)], 0).data)
     with pytest.raises(ParseError, match="export name"):
         PU._rebuild_exports(img4, exp_rva, len(body), 0x8000)
+    # A stored export RVA near 4 GiB: the rebuilt directory would not fit below it.
+    with pytest.raises(ParseError, match="out of range"):
+        PU._rebuild_exports(img, exp_rva, len(body), 0xFFFFFFF0)
+    assert PU._rebuild_exports(img, exp_rva, len(body), 0xFFFFFFFF - len(out)) is not None  # just fits
+    with pytest.raises(CancelledError):
+        PU._rebuild_exports(img, exp_rva, len(body), 0x8000, should_cancel=lambda: True)
+    assert PU._rebuild_exports(img, exp_rva, len(body), 0x8000, should_cancel=lambda: False) == out
 
 
 # ---------------------------------------------------------------------------
@@ -252,16 +336,16 @@ def test_restore_imports_into_a_names_area():
     img, table = _import_fixture()
     image = PU._Image(bytearray(0x400), 0x1000)
     dlls = PU._parse_imports(PU._Image(bytearray(table + bytes(64)), 0x1000), 0, img, 0x1000, 4, 1 << 31, Messages())
-    PU._restore_imports(image, dlls, 0x1200, 0x1280, 4, 1 << 31, set_oft=True)
+    PU._restore_imports(image, dlls, 0x1200, 0x1280, 4, 1 << 31)
     desc = image.read(0x1200, 40)
     oft, _, _, name, iat = struct.unpack_from("<IIIII", desc, 0)
-    assert (oft, name, iat) == (0x1100, 0x1280, 0x1100)
+    assert (oft, name, iat) == (0, 0x1280, 0x1100)  # OriginalFirstThunk stays as stored
     assert image.read(0x1280, 13) == b"KERNEL32.DLL\x00"
     first = struct.unpack_from("<I", image.data, 0x100)[0]
     assert image.read(first + 2, 12) == b"ExitProcess\x00"
     assert struct.unpack_from("<III", image.data, 0x104) == ((1 << 31) | 39, (1 << 31) | 7, 0)
     with pytest.raises(TruncatedError):
-        PU._restore_imports(PU._Image(bytearray(0x100), 0x1000), dlls, 0x1200, 0x1280, 4, 1 << 31, set_oft=False)
+        PU._restore_imports(PU._Image(bytearray(0x100), 0x1000), dlls, 0x1200, 0x1280, 4, 1 << 31)
 
 
 # ---------------------------------------------------------------------------
@@ -269,57 +353,50 @@ def test_restore_imports_into_a_names_area():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", [n for n, e in CORPUS.items() if e["container"] == "pe"])
+@pytest.mark.parametrize("is64,filter_id", [(False, 0x26), (True, 0x49)])
 @pytest.mark.parametrize("fill", [b"\x00", b"\xa5"])
-def test_real_files_without_a_packheader(name, fill):
-    data = bytearray(corpus(name))
-    ph = detect_upx(bytes(data)).packheader
-    data[ph.offset : ph.offset + 32] = fill * 32
-    result = unpack(bytes(data))
-    entry = CORPUS[name]
-    assert normalized_hash(result.data, entry["normalize"]) == entry["expected_sha256"]
+def test_files_without_a_packheader(is64, filter_id, fill):
+    packed = bytearray(packed_pe(is64, 8, filter_id).data)
+    ph = detect_upx(bytes(packed)).packheader
+    packed[ph.offset : ph.offset + 32] = fill * 32
+    result = unpack(bytes(packed))
+    assert result.data == unpack(packed_pe(is64, 8, filter_id).data).data
     assert any("by probing" in note for note in result.notes)
     assert any("detected filter" in note for note in result.notes)
-    # The exact id is recovered (0x11 is not mistaken for 0x13, 0x25 not for 0x26), and flagged as a guess.
-    assert result.filter_id == ph.filter_id
-    assert result.filter_guessed and result.complete
+    assert result.filter_id == filter_id and result.filter_guessed and result.complete
     assert unpack_status(result) == "complete, filter guessed"
 
 
+def test_a_filter_range_above_the_filter_limit_is_an_issue(monkeypatch):
+    monkeypatch.setattr(F, "MAX_FILTER_SIZE", 16)
+    result = unpack(packed_pe(False, 8, 0x26).data)
+    assert any(issue.startswith("filter 0x26") and "could not be undone" in issue for issue in result.issues)
+    assert not result.complete and result.data[:2] == b"MZ"
+
+
 def test_filter_from_the_packheader_is_not_a_guess():
-    result = unpack(corpus("w32_exe.exe__5.3.1__f11"))
+    result = unpack(packed_pe(False, 8, 0x11).data)
     assert result.filter_id == 0x11 and not result.filter_guessed
     assert unpack_status(result) == "complete"
 
 
-def test_single_opcode_loader_loops_of_real_files():
-    """The i386 loaders of the corpus name their filter family exactly."""
-    expected = {0x11: (0x14, 0x11), 0x12: (0x15, 0x12), 0x14: (0x14, 0x11), 0x25: (0x25,), 0x26: (0x26,), 0x46: (0x46,)}
-    seen = set()
-    for name, entry in CORPUS.items():
-        if entry["format"] != "win32/pe":
-            continue
-        packed = corpus(name)
-        info = detect_upx(packed)
-        unpacker = PU._PEUnpacker(packed, info, UnpackOptions(), Monitor())
-        hint = stub_filter_hint(unpacker._loader_code(), unpacker.pe.machine)
-        fid = info.packheader.filter_id
-        assert hint.confirmed and hint.candidates == expected[fid], name
-        assert (hint.cto8 is not None) == (fid in (0x25, 0x26, 0x46)), name
-        if hint.cto8 is not None:
-            assert hint.cto8 == info.packheader.filter_cto, name
-        seen.add(fid)
-    assert {0x11, 0x12, 0x25, 0x26} <= seen
-
-
-def test_unrecognised_loader_code_still_finds_a_marker_filter(monkeypatch):
-    data = bytearray(corpus("w32_exe.exe__5.3.1__def"))
-    ph = detect_upx(bytes(data)).packheader
-    data[ph.offset : ph.offset + 32] = bytes(32)
-    monkeypatch.setattr(PU._PEUnpacker, "_loader_code", lambda self: b"\x90" * 64)  # a modified loader
-    result = unpack(bytes(data))
-    assert result.filter_id == 0x26 and result.filter_guessed
-    assert normalized_hash(result.data, ["checksum"]) == CORPUS["w32_exe.exe__5.3.1__def"]["expected_sha256"]
+def test_windows_ce_files_are_detected_but_not_unpacked():
+    packed = bytearray(packed_pe(False, 8, 0).data)
+    ph = detect_upx(bytes(packed)).packheader
+    packed[ph.offset + 5] = 21  # arm/pe
+    packed[ph.offset + 31] = sum(packed[ph.offset + 4 : ph.offset + 31]) % 251
+    info = detect_upx(bytes(packed))
+    assert info.format_name == "arm/pe" and info.is_pe
+    assert info.unpack_support() == (False, "Windows CE (arm/pe) files are not supported")
+    with pytest.raises(UnsupportedError, match="Windows CE"):
+        unpack(bytes(packed))
+    # Without a PackHeader, a 32-bit ARM machine also means arm/pe.
+    lfanew = struct.unpack_from("<I", packed, 0x3C)[0]
+    packed[ph.offset : ph.offset + 32] = bytes(32)
+    for machine in (0x01C0, 0x01C2, 0x01C4):
+        struct.pack_into("<H", packed, lfanew + 4, machine)
+        info = detect_upx(bytes(packed))
+        assert info.format_name == "arm/pe" and not info.unpackable
 
 
 def test_tampered_sizes_are_probed_for_every_method():
@@ -337,8 +414,22 @@ def test_payload_trimming_rejects_garbage():
     assert PU._looks_exact(b"\x00" * 8, 100) is False
 
 
+def test_payload_trimming_finds_the_real_end_before_trailing_garbage():
+    payload = packed_pe(False, 8, 0x26).payload
+    garbage = b"\xa5" * 100 + b"PE\x00\x00" + b"\xa5" * 300 + b"PE\x00\x00" + bytes(64)
+    assert PU._trim_payload(payload + garbage) == payload
+    assert PU._trim_payload(payload) == payload
+    # _looks_exact over a prefix (length) equals _looks_exact over a copy of that prefix.
+    for end in (len(payload), len(payload) - 3, 40):
+        for ext in (0, 8, end - 20):
+            assert PU._looks_exact(payload, ext, end) == PU._looks_exact(payload[:end], ext)
+    with pytest.raises(CancelledError):
+        PU._trim_payload(payload + garbage, should_cancel=lambda: True)
+    assert PU._trim_payload(payload + garbage, should_cancel=lambda: False) == payload
+
+
 def test_generic_layout_is_used_when_the_reference_layout_does_not_fit(monkeypatch):
-    packed = corpus("w32_exe.exe__5.3.1__def")
+    packed = packed_pe(False, 8, 0x26).data
     reference = unpack(packed)
     monkeypatch.setattr(PU._PEUnpacker, "_write", lambda self, *args: None)
     result = unpack(packed)
@@ -351,7 +442,7 @@ def test_generic_layout_is_used_when_the_reference_layout_does_not_fit(monkeypat
 
 
 def test_import_write_back_failure_falls_back(monkeypatch):
-    packed = corpus("w32_exe.exe__5.3.1__def")
+    packed = packed_pe(False, 8, 0x26).data
 
     def fail(*args, **kwargs):
         raise TruncatedError("descriptor area outside the image")
@@ -361,11 +452,11 @@ def test_import_write_back_failure_falls_back(monkeypatch):
     assert not result.reference_layout
     assert any("could not be written back in place" in note for note in result.notes)
     names = {e.dll.lower() for e in result.imports}
-    assert {"kernel32.dll", "user32.dll", "ws2_32.dll"} <= names
+    assert names == {dll.lower() for dll, _ in IMPORTS}
 
 
 def test_write_rejects_unusable_layouts():
-    packed = corpus("w32_exe.exe__5.3.1__def")
+    packed = packed_pe(False, 8, 0x26).data
     info = detect_upx(packed)
     unpacker = PU._PEUnpacker(packed, info, UnpackOptions(), PU.Monitor())
     payload, _ = PU._decompress_payload(packed, unpacker.pe, info.packheader, UnpackOptions(), PU.Monitor(), Messages())
@@ -395,7 +486,7 @@ def test_write_rejects_unusable_layouts():
 
 
 def test_section_bytes_are_padded_and_bounded():
-    packed = corpus("w32_exe.exe__5.3.1__def")
+    packed = packed_pe(False, 8, 0x26).data
     info = detect_upx(packed)
     unpacker = PU._PEUnpacker(packed, info, UnpackOptions(max_output=0x100), PU.Monitor())
     image = PU._Image(bytearray(16), 0x1000)
@@ -408,14 +499,10 @@ def test_section_bytes_are_padded_and_bounded():
 
 
 def test_missing_import_and_resource_information_is_reported():
-    packed = corpus("w32_exe.exe__5.3.1__def")
-    info = detect_upx(packed)
-    unpacker = PU._PEUnpacker(packed, info, UnpackOptions(), PU.Monitor())
-    payload, _ = PU._decompress_payload(packed, unpacker.pe, info.packheader, UnpackOptions(), PU.Monitor(), Messages())
-    skip = PU.payload_header_offset(payload)
-    header = PU._Header(payload[skip : skip + P.NT_HEADERS_SIZE_PE32])
-    image = PU._Image(bytearray(payload[:skip]), 0x1000)
+    _, unpacker, payload, header, image = _unpacker_and_payload()
     end = len(payload) - 4
+    header.set_directory(P.DIR_RESOURCE, image.rvamin + 0x100, 0x100)
+    unpacker.pe = _replace_dir(unpacker.pe, P.DIR_RESOURCE, (unpacker.pe.sections[-1].virtual_address, 0x40))
     assert unpacker._resources(image, header, payload, end - 1, end) == end - 1
     assert any("resource information is missing" in i for i in unpacker.msgs.issues)
     ext = unpacker._relocs(image, header, payload, end - 2, end, 0, False, 0)
@@ -431,39 +518,55 @@ def test_missing_import_and_resource_information_is_reported():
     assert any("outside the image" in i for i in unpacker.msgs.issues)
 
 
+def _export_pe():
+    """A packed file whose only section holds an export directory with one function."""
+    exp_rva = 0x1000
+    body = bytearray(40)
+    funcs, names, ords = exp_rva + 40, exp_rva + 44, exp_rva + 48
+    dll_name, fn_name = exp_rva + 52, exp_rva + 60
+    struct.pack_into("<IIHHIIIIIII", body, 0, 0, 0, 0, 0, dll_name, 1, 1, 1, funcs, names, ords)
+    body += struct.pack("<IIHH", 0x2000, fn_name, 0, 0) + b"lib.dll\x00" + b"entry\x00"
+    built = pb.build_pe([(".edata", bytes(body).ljust(0x200, b"\x00"), pb.DATA)], 0,
+                        extra_dirs={P.DIR_EXPORT: (exp_rva, len(body))})
+    return P.parse_pe(built.data), len(body)
+
+
 def test_reloc_and_export_failures_become_issues():
-    packed = corpus("w32_dll.dll__5.3.1__def")
-    info = detect_upx(packed)
-    unpacker = PU._PEUnpacker(packed, info, UnpackOptions(), PU.Monitor())
-    payload, _ = PU._decompress_payload(packed, unpacker.pe, info.packheader, UnpackOptions(), PU.Monitor(), Messages())
-    skip = PU.payload_header_offset(payload)
-    header = PU._Header(payload[skip : skip + P.NT_HEADERS_SIZE_PE32])
-    image = PU._Image(bytearray(payload[:skip]), 0x1000)
-    end = len(payload) - 4
-    broken = bytearray(payload)
-    struct.pack_into("<I", broken, end - 7, 0x7FFFFFF0)  # crelocs (before big_relocs and icondir_count)
-    unpacker._relocs(image, header, bytes(broken), end - 7, end, 2, False, 0)
+    _, unpacker, _, header, image = _unpacker_and_payload()
+    broken = struct.pack("<IB", 0x7FFFFFF0, 2) + b"\x00\x00"  # crelocs far outside the image
+    unpacker._relocs(image, header, broken + bytes(4), 0, len(broken), 2, False, 0)
     assert any("could not be decoded" in i for i in unpacker.msgs.issues)
     moved = PU._Header(bytes(header.blob))
     moved.set_directory(P.DIR_EXPORT, 0x7FFFF000, 0x100)
     unpacker._exports(image, moved)
-    assert any("export directory not rebuilt" in i for i in unpacker.msgs.issues)
-    unpacker.pe = P.parse_pe(pb.build_pe([(".t", b"\xc3" * 16, pb.CODE)], 0).data)
-    unpacker._exports(image, moved)
     assert any("not found in the packed file" in i for i in unpacker.msgs.issues)
+    unpacker.pe, _ = _export_pe()
+    unpacker._exports(image, moved)
+    assert any("export directory not rebuilt" in i for i in unpacker.msgs.issues)
+    assert "exports" not in unpacker.restored
 
 
-def test_loader_code_window():
-    packed = corpus("w32_exe.exe__5.3.1__def")
-    unpacker = PU._PEUnpacker(packed, detect_upx(packed), UnpackOptions(), PU.Monitor())
-    assert b"\x80\x3f" in unpacker._loader_code()
-    single = pb.build_pe([(".t", b"\xc3" * 16, pb.CODE)], 0).data
-    unpacker.pe = P.parse_pe(single)
-    assert unpacker._loader_code() == b""
+def test_moved_export_directory_is_rebuilt_at_its_original_rva():
+    _, unpacker, _, header, image = _unpacker_and_payload()
+    unpacker.pe, size = _export_pe()
+    target = image.rvamin + 0x800
+    header.set_directory(P.DIR_EXPORT, target, size)
+    unpacker._exports(image, header)
+    assert unpacker.restored == ["exports"] and not unpacker.msgs.issues
+    assert image.read(target, 40) == PU._rebuild_exports(unpacker.pe, 0x1000, size, target)[:40]
+    assert image.read(image.uint(target + 12, 4), 8) == b"lib.dll\x00"  # the name RVA points at the moved name
+    name_table = image.uint(target + 32, 4)
+    assert image.read(image.uint(name_table, 4), 6) == b"entry\x00"
+    assert image.uint(image.uint(target + 28, 4), 4) == 0x2000  # the function RVA is kept
+    unchanged = PU._Header(bytes(header.blob))
+    unchanged.set_directory(P.DIR_EXPORT, 0x1000, size)  # not moved: nothing to do
+    unpacker._exports(image, unchanged)
+    assert unpacker.restored == ["exports"]
 
 
-def _unpacker_and_payload(name):
-    packed = corpus(name)
+def _unpacker_and_payload(is64=False):
+    """A synthetic packed file, its unpacker, payload, stored header (with a relocation directory) and image."""
+    packed = packed_pe(is64, 8, 0x26).data
     info = detect_upx(packed)
     unpacker = PU._PEUnpacker(packed, info, UnpackOptions(), PU.Monitor())
     payload, _ = PU._decompress_payload(packed, unpacker.pe, info.packheader, UnpackOptions(), PU.Monitor(), Messages())
@@ -471,11 +574,13 @@ def _unpacker_and_payload(name):
     size = P.NT_HEADERS_SIZE_PE32_PLUS if payload[skip + 24 : skip + 26] == b"\x0b\x02" else P.NT_HEADERS_SIZE_PE32
     header = PU._Header(payload[skip : skip + size])
     sections = P.parse_section_table(payload, skip + size, header.nsections)
-    return packed, unpacker, payload, header, PU._Image(bytearray(payload[:skip]), sections[0].virtual_address)
+    image = PU._Image(bytearray(payload[:skip]), sections[0].virtual_address)
+    header.set_directory(P.DIR_BASERELOC, image.rvamin + 0x2000, 0x100)
+    return packed, unpacker, payload, header, image
 
 
 def test_sixteen_bit_relocation_lists():
-    _, unpacker, _, header, image = _unpacker_and_payload("w32_exe.exe__5.3.1__def")
+    _, unpacker, _, header, image = _unpacker_and_payload()
     rvamin = image.rvamin
     stream_at = 0x400
     image.data[stream_at : stream_at + 2] = b"\x14\x00"  # one HIGHLOW fixup at rvamin + 0x10
@@ -496,12 +601,38 @@ def test_sixteen_bit_relocation_lists():
     assert any("could not be decoded" in i for i in unpacker.msgs.issues)
 
 
+def test_sixteen_bit_relocation_lists_are_counted(monkeypatch):
+    _, unpacker, _, header, image = _unpacker_and_payload()
+    stream_at = 0x400
+    image.data[stream_at] = 0  # an empty main list
+    words = struct.pack("<65I", *range(0x100, 0x100 + 4 * 65, 4)) + bytes(4)  # 65 LOW entries
+    image.data[stream_at + 1 : stream_at + 1 + len(words)] = words
+    extra = struct.pack("<IB", stream_at, 4) + b"\x00\x00"
+    monkeypatch.setattr(PU, "_MAX_RELOCS", 64)
+    assert unpacker._relocs(image, header, extra + bytes(4), 0, len(extra), 0, False, 0) == 5
+    assert "base relocations could not be decoded: too many relocations" in unpacker.msgs.issues
+    monkeypatch.setattr(PU, "_MAX_RELOCS", 65)
+    unpacker.msgs.issues.clear()
+    unpacker._relocs(image, header, extra + bytes(4), 0, len(extra), 0, False, 0)
+    assert unpacker.msgs.issues == [] and "base relocations (65)" in unpacker.restored
+
+
+def test_relocations_beyond_4_gib_are_an_issue():
+    _, unpacker, _, header, _ = _unpacker_and_payload()
+    image = PU._Image(bytearray(0x2000), 0xFFFFF000)
+    image.data[0x100:0x105] = b"\xf0\x04\x10\x00\x00"  # one fixup at 0x1000: RVA 0x1_0000_0000
+    extra = struct.pack("<IB", 0x100, 0) + b"\x00\x00"
+    assert unpacker._relocs(image, header, extra + bytes(4), 0, len(extra), 0, False, 0) == 5
+    assert "base relocations could not be decoded: relocations lie beyond 4 GiB" in unpacker.msgs.issues
+
+
 def test_relocation_table_that_does_not_fit():
-    _, unpacker, payload, header, image = _unpacker_and_payload("w32_exe.exe__5.3.1__def")
-    end = len(payload) - 4
+    _, unpacker, _, header, image = _unpacker_and_payload()
+    image.data[0x400:0x402] = b"\x14\x00"  # one fixup at rvamin + 0x10
+    extra = struct.pack("<IB", 0x400, 0) + b"\x00\x00"
     moved = PU._Header(bytes(header.blob))
     moved.set_directory(P.DIR_BASERELOC, image.rvamin + len(image.data) - 4, 0x100)
-    unpacker._relocs(image, moved, payload, end - 7, end, 2, False, 0)
+    unpacker._relocs(image, moved, extra + bytes(4), 0, len(extra), 2, False, 0)
     assert any("does not fit at its original RVA" in i for i in unpacker.msgs.issues)
 
 
@@ -513,26 +644,64 @@ def _replace_dir(img, index, value):
     return replace(img, optional=replace(img.optional, data_directories=tuple(dirs)))
 
 
+RES_ORIGINAL = 0x1400  # where the icon group goes back to in the unpacked image
+
+
+def _icon_resource_section(data_size=6):
+    """root -> RT_GROUP_ICON -> name 1 -> language 0x409 -> one data entry; the original RVA precedes the data."""
+    base = 0x1000  # build_pe places the only section here
+    blob = bytearray()
+    blob += struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1) + struct.pack("<II", PU.RT_GROUP_ICON, 0x80000000 | 24)
+    blob += struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1) + struct.pack("<II", 1, 0x80000000 | 48)
+    blob += struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1) + struct.pack("<II", 0x409, 72)
+    blob += struct.pack("<IIII", base + 92, data_size, 0, 0)
+    blob += struct.pack("<I", RES_ORIGINAL) + struct.pack("<HHH", 0, 1, 1) + bytes(2)
+    return bytes(blob)
+
+
+def _resource_unpacker(blob, icondir_count=0):
+    _, unpacker, _, header, image = _unpacker_and_payload()
+    packed = pb.build_pe([(".rsrc", blob, pb.DATA)], 0, extra_dirs={P.DIR_RESOURCE: (0x1000, len(blob))}).data
+    unpacker.pe = P.parse_pe(packed)
+    unpacker.buf = packed
+    header.set_directory(P.DIR_RESOURCE, image.rvamin + 0x100, 0x100)
+    image.data[0x100:0x200] = bytes(0x100)  # the original directory was cleared
+    extra = struct.pack("<H", icondir_count)
+    return unpacker, header, image, extra
+
+
+def test_resources_icon_count_and_cleared_directory_are_restored():
+    unpacker, header, image, extra = _resource_unpacker(_icon_resource_section(), icondir_count=3)
+    assert image.rvamin == 0x1000
+    assert unpacker._resources(image, header, extra, 0, len(extra)) == 2
+    assert unpacker.restored == ["resources"] and not unpacker.msgs.issues
+    assert image.read(RES_ORIGINAL, 6) == struct.pack("<HHH", 0, 1, 3)  # the icon count from the payload
+    o_rva = header.directory(P.DIR_RESOURCE)[0]
+    assert struct.unpack_from("<HH", image.read(o_rva, 16), 12) == (0, 1)
+    # Same tree shape, so the only data entry is again at +72, now pointing at the original RVA.
+    assert struct.unpack_from("<II", image.read(o_rva + 72, 8)) == (RES_ORIGINAL, 6)
+
+
+def test_resource_directory_that_survived_is_kept():
+    unpacker, header, image, extra = _resource_unpacker(_icon_resource_section())
+    o_rva = header.directory(P.DIR_RESOURCE)[0]
+    image.write(o_rva, b"\xee" * 16)
+    unpacker._resources(image, header, extra, 0, len(extra))
+    assert image.read(o_rva, 16) == b"\xee" * 16 and unpacker.restored == ["resources"]
+
+
 def test_resource_restore_problems_are_issues():
-    packed, unpacker, payload, header, image = _unpacker_and_payload("w32_exe.exe__5.3.1__def")
-    end = len(payload) - 4
-    p_rva, _ = unpacker.pe.optional.directory(P.DIR_RESOURCE)
-    tree = PU._ResourceTree(unpacker.pe, p_rva, 0x10000)
-    leaf = next(item for item in tree.leaves if item.offset > p_rva)
-    data = bytearray(packed)
-    pos = data.find(leaf.data)
-    struct.pack_into("<I", data, pos + 4, 0x7FFFF)  # size far beyond the section
-    broken = PU._PEUnpacker(bytes(data), detect_upx(bytes(data)), UnpackOptions(), PU.Monitor())
-    broken._resources(image, header, payload, end - 2, end)
-    assert any("resources not restored" in i for i in broken.msgs.issues)
+    unpacker, header, image, extra = _resource_unpacker(_icon_resource_section(data_size=0x7FFF))
+    unpacker._resources(image, header, extra, 0, len(extra))
+    assert unpacker.msgs.issues == ["resources not restored: resource data lies outside the packed resource section"]
     other = P.parse_pe(pb.build_pe([(".t", b"\xc3" * 16, pb.CODE), (".r", b"\x00" * 64, pb.DATA)], 0).data)
     unpacker.pe = _replace_dir(other, P.DIR_RESOURCE, (0x1000, 0x40))
-    unpacker._resources(image, PU._Header(bytes(header.blob)), payload, end - 2, end)
+    unpacker._resources(image, PU._Header(bytes(header.blob)), extra, 0, len(extra))
     assert any("not in the last section" in i for i in unpacker.msgs.issues)
 
 
 def test_imports_before_a_damaged_entry_are_kept(monkeypatch):
-    _, unpacker, _, _, _ = _unpacker_and_payload("w32_exe.exe__5.3.1__def")
+    _, unpacker, _, _, _ = _unpacker_and_payload()
     names = {1: b"KERNEL32.dll", 2: b"USER32.dll"}
     monkeypatch.setattr(PU, "_packed_cstring", lambda pe, rva: names[rva - unpacker.pe.optional.directory(P.DIR_IMPORT)[0]])
     table = struct.pack("<II", 1, 0x10) + b"\x01Sleep\x00" + b"\xff\x05\x00" + b"\x00"

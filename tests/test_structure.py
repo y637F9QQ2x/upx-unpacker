@@ -51,6 +51,12 @@ def test_entry_point_is_minimal():
     imp = node.body[0]
     assert isinstance(imp, ast.ImportFrom) and imp.level == 1 and imp.module == "upx_unpacker.plugin"
     assert [h.type.id for h in node.handlers] == ["ImportError"]
+    # Only a missing Binary Ninja is swallowed; every other import error is re-raised.
+    (handler,) = node.handlers
+    assert handler.name == "_exc"
+    (check,) = handler.body
+    assert isinstance(check, ast.If) and [type(n) for n in check.body] == [ast.Raise]
+    assert "binaryninja" in ast.unparse(check.test) and "__package__" in ast.unparse(check.test)
 
 
 @pytest.mark.parametrize("path,source", PACKAGE_SOURCES, ids=_ids(PACKAGE_SOURCES))
@@ -105,6 +111,7 @@ def test_future_annotations(path, source):
 
 
 def test_core_has_no_mutable_module_state():
+    """Module-level tables are bound once to immutable values (tuples, frozensets, MappingProxyType)."""
     for path, source in CORE_SOURCES:
         tree = ast.parse(source)
         for node in tree.body:
@@ -113,8 +120,13 @@ def test_core_has_no_mutable_module_state():
                 if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
                     continue
                 value = node.value
-                assert not isinstance(value, (ast.List, ast.Set, ast.ListComp, ast.SetComp)), (
+                assert not isinstance(value, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)), (
                     f"mutable module-level container in {path}:{node.lineno}"
                 )
                 if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-                    assert value.func.id not in ("list", "set", "bytearray"), path
+                    assert value.func.id not in ("list", "dict", "set", "bytearray", "defaultdict"), (
+                        f"{path}:{node.lineno}"
+                    )
+            assert not isinstance(node, (ast.For, ast.While)), f"import-time loop building state in {path}:{node.lineno}"
+        for node in ast.walk(tree):
+            assert not isinstance(node, ast.Global), f"{path}:{node.lineno} uses global state"

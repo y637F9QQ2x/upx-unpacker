@@ -83,6 +83,31 @@ def test_deflate_round_trip_and_errors():
     assert codecs.deflate_decompress(empty.compress(b"") + empty.flush(), 0) == b""
 
 
+def test_deflate_stream_longer_than_declared_is_rejected():
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    raw = co.compress(b"a" * 2000) + co.flush()
+    with pytest.raises(DecompressionError, match="holds more than 1000 bytes"):
+        codecs.deflate_decompress(raw, 1000)
+    assert codecs.deflate_decompress(raw, 2000) == b"a" * 2000
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    sample = co.compress(SAMPLE) + co.flush()
+    for size in (1, 100, len(SAMPLE) - 1):
+        with pytest.raises(DecompressionError):
+            codecs.deflate_decompress(sample, size)
+    assert codecs.deflate_decompress(sample + b"trailing bytes", len(SAMPLE)) == SAMPLE
+
+
+def test_lzma_without_the_lzma_module(monkeypatch):
+    block = codecs.lzma_compress_upx(SAMPLE)
+    monkeypatch.setattr(codecs, "lzma", None)  # a Python build without the _lzma extension
+    assert codecs.decompress(codecs.METHOD_LZMA, block, len(SAMPLE)) == SAMPLE
+    assert codecs.lzma_decompress_upx(block, len(SAMPLE) + 100, exact=False) == SAMPLE
+    prefix = codecs.lzma_decompress_upx(block, 1000, exact=False)
+    assert prefix and SAMPLE.startswith(prefix)
+    with pytest.raises(UnsupportedError, match="lzma module"):
+        codecs.lzma_compress_upx(SAMPLE)
+
+
 def test_dispatch_rejects_unsupported_and_bad_sizes():
     for method in (0, 1, 11, 12, 13, 16, 17, 255):
         with pytest.raises(UnsupportedError):

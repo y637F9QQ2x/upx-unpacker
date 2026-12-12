@@ -22,7 +22,7 @@ from .core.detect import UPX_MAGIC, UPXInfo, detect_upx
 from .core.elf import PAGE_MASK as ELF_PAGE_MASK
 from .core.elf import link_base as elf_link_base
 from .core.elf import parse_elf_header
-from .core.errors import DecompressionError, LimitError, NotPackedError, ParseError, TruncatedError
+from .core.errors import CancelledError, DecompressionError, LimitError, NotPackedError, ParseError, TruncatedError
 from .core.filters import filter_name
 from .core.unpack import UnpackOptions, UnpackResult, unpack
 
@@ -42,7 +42,8 @@ SETTING_ANNOTATE = "upx_unpacker.annotateView"
 SETTING_TRANSFORM = "upx_unpacker.registerTransform"
 
 DEFAULT_MAX_OUTPUT_MIB = 256
-MAX_OUTPUT_MIB = 2048
+#: The suite-wide cap on decompressed output (256 MiB); larger saved values are clamped.
+MAX_OUTPUT_MIB = 256
 DEFAULT_SUFFIX = ".unpacked"
 LIMIT_HINT = (
     "raise Settings > UPX Unpacker > Maximum Input / Output Size (MiB) "
@@ -207,6 +208,11 @@ def forget_probe(bv: Any) -> None:
         pass
 
 
+def _split_name(path: str) -> str:
+    """The file name of *path*, also for a path written on another OS (``C:\\x\\a.exe`` on Linux)."""
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
 def source_path(bv: Any) -> Optional[str]:
     file = getattr(bv, "file", None)
     for attr in ("original_filename", "filename"):
@@ -224,11 +230,20 @@ def default_output_path(bv: Any, suffix: Optional[str] = None) -> Optional[str]:
     if not base:
         return None
     suffix = suffix if suffix is not None else setting_str(SETTING_SUFFIX, DEFAULT_SUFFIX)
-    name = os.path.basename(base)
+    name = _split_name(base)
     stem, ext = os.path.splitext(name)
     if not stem:  # dot files such as ".hidden"
         stem, ext = name, ""
-    return base[: len(base) - len(name)] + stem + suffix + ext
+    directory = base[: len(base) - len(name)]
+    if directory and not os.path.isdir(directory):
+        # The input path was recorded on another machine (a database from another OS):
+        # write next to the database on this one instead.
+        file = getattr(bv, "file", None)
+        database = getattr(file, "filename", None) if file is not None else None
+        local = os.path.dirname(database) if isinstance(database, str) and database else ""
+        if local and os.path.isdir(local):
+            directory = local + os.sep
+    return directory + stem + suffix + ext
 
 
 def same_file(path: str, other: Optional[str]) -> bool:
@@ -242,9 +257,11 @@ def same_file(path: str, other: Optional[str]) -> bool:
     return os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(other))
 
 
-def detect_view(bv: Any, options: Optional[UnpackOptions] = None) -> Optional[UPXInfo]:
+def detect_view(
+    bv: Any, options: Optional[UnpackOptions] = None, should_cancel: Optional[Callable[[], bool]] = None
+) -> Optional[UPXInfo]:
     opts = options or get_options()
-    return detect_upx(read_file_bytes(bv, opts.max_output))
+    return detect_upx(read_file_bytes(bv, opts.max_output), should_cancel=should_cancel)
 
 
 def unpack_view(
@@ -255,7 +272,7 @@ def unpack_view(
 ) -> UnpackResult:
     opts = options or get_options()
     data = read_file_bytes(bv, opts.max_output)
-    info = detect_upx(data)
+    info = detect_upx(data, should_cancel=should_cancel)
     if info is None:
         raise NotPackedError("no UPX structures were found in this file")
     return unpack(data, opts, info=info, should_cancel=should_cancel, progress=progress)
@@ -402,18 +419,33 @@ def save_state(bv: Any, payload: Dict[str, Any]) -> None:
     bv.store_metadata(STATE_KEY, json.dumps(document, sort_keys=True))
 
 
+#: Stored state is a few KiB; anything far larger is not ours and is not parsed.
+_MAX_STATE_SIZE = 4 << 20
+
+
 def load_state(bv: Any) -> Optional[Dict[str, Any]]:
     try:
         raw = bv.query_metadata(STATE_KEY)
     except Exception:  # KeyError when absent; anything else means unusable metadata
         return None
+    if isinstance(raw, (str, bytes, bytearray)) and len(raw) > _MAX_STATE_SIZE:
+        return None
     try:
         document = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: deeply nested crafted JSON
         return None
     if not isinstance(document, dict) or document.get("version") != STATE_VERSION:
         return None
     return document
+
+
+def has_state(bv: Any) -> bool:
+    """True when this plugin stored metadata in *bv*, whether or not it is still readable."""
+    try:
+        bv.query_metadata(STATE_KEY)
+    except Exception:
+        return False
+    return True
 
 
 @dataclass
@@ -622,6 +654,19 @@ def open_in_ui(path: str) -> bool:
         return False
 
 
+def _discard_temporary(path: str) -> None:
+    """Remove the unfinished temporary file that write_output itself just created.
+
+    This is the plugin's only file deletion (the engineering-rule tests allow
+    os.unlink here and nowhere else).  It is called only with the name that
+    tempfile.mkstemp returned in the same write_output call, never with a
+    path that came from the user or from a view; a file that is already gone
+    is ignored.
+    """
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
 def write_output(path: str, data: bytes, *, source: Optional[str] = None) -> str:
     """Atomically write *data* to *path*; refuses to overwrite *source*."""
     target = os.path.abspath(path)
@@ -634,8 +679,7 @@ def write_output(path: str, data: bytes, *, source: Optional[str] = None) -> str
             handle.write(data)
         os.replace(temp, target)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(temp)
+        _discard_temporary(temp)
         raise
     return target
 
@@ -660,8 +704,17 @@ def make_transform_class(options_factory: Callable[[], UnpackOptions] = get_opti
         group = "Unpack"
 
         def perform_decode(self, data: Any, params: Any) -> Optional[bytes]:
+            # Runs synchronously on the calling thread (the UI thread from the Transform
+            # menu): refuse input above the configured limit before copying it.
             try:
-                result = unpack(bytes(data), options_factory())
+                opts = options_factory()
+                if len(data) > opts.max_output:
+                    log_warn(f"transform skipped: {len(data)} bytes exceed the configured limit; {LIMIT_HINT}")
+                    return None
+                result = unpack(bytes(data), opts)
+            except CancelledError:
+                log_info("transform cancelled")
+                return None
             except ParseError as exc:
                 log_warn(f"transform failed: {explain_error(exc)}")
                 return None

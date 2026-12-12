@@ -1,23 +1,31 @@
-"""Validation against real UPX output (``tests/corpus``).
+"""Validation against real UPX output (opt-in: ``UPX_UNPACKER_CORPUS=<dir>``).
 
 Every sample was packed by an official UPX release (3.96, 4.2.4, 5.3.1) and
 the expected hash is that of ``upx -d`` from the same release (see
 ``corpus/manifest.json`` and ``corpus/tools/build.sh``), so these checks do
-not depend on the implementation under test.
+not depend on the implementation under test.  The packed files are not part
+of this repository (they contain UPX's GPL loader code, see
+``corpus/PROVENANCE.md``); without the variable every test here is skipped
+and the synthetic fixtures of the other modules carry the coverage.
 """
 
 from __future__ import annotations
 
 import hashlib
 import random
+import struct
 
 import pytest
 
-from _corpus import BY_NAME, NORMALIZE_FIELDS, SAMPLES, load, normalize, normalized_hash
+from _corpus import BY_NAME, ENV_VAR, NORMALIZE_FIELDS, SAMPLES, available, load, normalize, normalized_hash
 from upx_unpacker.core import pe as P
+from upx_unpacker.core import pe_unpack as PU
 from upx_unpacker.core.detect import detect_upx, parse_b_info
 from upx_unpacker.core.errors import ParseError
+from upx_unpacker.core.report import unpack_status
 from upx_unpacker.core.unpack import UnpackOptions, unpack
+
+pytestmark = pytest.mark.skipif(not available(), reason=f"opt-in: set {ENV_VAR} to a directory holding the real-UPX corpus")
 
 
 @pytest.mark.parametrize("entry", SAMPLES, ids=[e["name"] for e in SAMPLES])
@@ -218,3 +226,60 @@ def test_normalize_rejects_unknown_fields():
     cleared = normalize(data, ["reloc-data"])
     assert len(cleared) == len(data)
 
+
+
+# ---------------------------------------------------------------------------
+# PE restore steps and recovery on real files
+# ---------------------------------------------------------------------------
+
+
+def test_relocation_rebuild_on_real_files():
+    for name in ("w32_exe.exe__5.3.1__def", "w64_dll.dll__4.2.4__nrv2d"):
+        result = _unpack(name)
+        img = P.parse_pe(result.data)
+        rva, size = img.optional.directory(P.DIR_BASERELOC)
+        table = img.read_rva(rva, size)
+        assert size == len(table) and struct.unpack_from("<I", table, 4)[0] <= size
+        assert any(r.startswith("base relocations") for r in result.restored)
+
+
+def test_stripped_relocations_stay_stripped():
+    result = _unpack("w32_fixed.exe__4.2.4__def")
+    img = P.parse_pe(result.data)
+    assert img.optional.directory(P.DIR_BASERELOC) == (0, 0)
+    assert img.characteristics & PU.RELOCS_STRIPPED
+
+
+def test_filter_from_the_packheader_is_not_a_guess():
+    result = _unpack("w32_exe.exe__5.3.1__f11")
+    assert result.filter_id == 0x11 and not result.filter_guessed
+    assert unpack_status(result) == "complete"
+
+
+#: Filters that the branch-target score alone recovers well enough on the corpus that the
+#: output equals upx -d (0x46 and 0x25 are taken for 0x26, which gives the same bytes here).
+SCORE_RECOVERS = {0x26, 0x46, 0x25, 0x49, 0x52}
+
+
+@pytest.mark.parametrize("name", [n for n, e in BY_NAME.items() if e["container"] == "pe"])
+@pytest.mark.parametrize("fill", [b"\x00", b"\xa5"])
+def test_real_files_without_a_packheader(name, fill):
+    data = bytearray(load(BY_NAME[name]))
+    ph = detect_upx(bytes(data)).packheader
+    data[ph.offset : ph.offset + 32] = fill * 32
+    result = unpack(bytes(data))
+    entry = BY_NAME[name]
+    assert any("by probing" in note for note in result.notes)
+    if ph.filter_id in SCORE_RECOVERS:
+        assert normalized_hash(result.data, entry["normalize"]) == entry["expected_sha256"]
+        assert result.filter_guessed and result.complete
+        assert unpack_status(result) == "complete, filter guessed"
+    elif ph.filter_id in (0x11, 0x14):
+        # CALL-only filters score like their CALL+JMP and marker relatives: the guess is
+        # flagged as such, and the output differs from upx -d in the JMP targets.
+        assert result.filter_guessed and result.filter_id != ph.filter_id
+        assert unpack_status(result) == "complete, filter guessed"
+        assert normalized_hash(result.data, entry["normalize"]) != entry["expected_sha256"]
+    else:  # 0x12 (JMP only): no candidate clearly improves the score
+        assert ph.filter_id == 0x12 and not result.filter_guessed and not result.complete
+        assert "filter information unavailable; branch targets may still be filtered" in result.issues

@@ -21,7 +21,8 @@ directories are always cleared because their contents are not reconstructed.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple, Union
+from types import MappingProxyType
+from typing import List, Mapping, Optional, Sequence, Tuple, Union
 
 from .errors import LimitError, ParseError
 from .imports import ImportEntry, ordinal_of
@@ -54,9 +55,9 @@ __all__ = [
 DEFAULT_CHARACTERISTICS = 0xE0000060  # code | initialized data | RWX
 IDATA_CHARACTERISTICS = 0xC0000040  # initialized data | read | write
 MAX_IMAGE_SIZE = 512 * 1024 * 1024
-_OPT_SIZE = {False: 224, True: 240}
-_DIRS_OFFSET = {False: 96, True: 112}
-_ORDINAL_FLAG = {False: 1 << 31, True: 1 << 63}
+_OPT_SIZE: Mapping[bool, int] = MappingProxyType({False: 224, True: 240})
+_DIRS_OFFSET: Mapping[bool, int] = MappingProxyType({False: 96, True: 112})
+_ORDINAL_FLAG: Mapping[bool, int] = MappingProxyType({False: 1 << 31, True: 1 << 63})
 _MAX_DOS_STUB = 0x800
 
 
@@ -283,6 +284,10 @@ def rebuild_pe(
     import_dir = (0, 0)
     iat_dir = (0, 0)
     end_rva = max((s.virtual_address + s.virtual_size for s in specs), default=sa)
+    # SizeOfImage is at least this much, so this is the same limit as below; checking it
+    # first keeps every RVA written from here on (import section included) below 4 GiB.
+    if align_up(end_rva, sa) > MAX_IMAGE_SIZE:
+        raise LimitError(f"SizeOfImage 0x{align_up(end_rva, sa):x} exceeds the limit")
     if imports:
         idata_rva = align_up(end_rva, sa)
         idata, import_dir, iat_dir, patches = build_import_section(imports, idata_rva, is64, specs)

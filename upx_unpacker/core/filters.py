@@ -3,8 +3,7 @@
 Before compression UPX rewrites the relative displacement of branch and call
 instructions into an absolute value, because absolute targets repeat far more
 often and compress better.  Unpacking has to convert them back exactly the
-way the reference unpacker does, otherwise every converted branch keeps a
-wrong target.
+way ``upx -d`` does, otherwise every converted branch keeps a wrong target.
 
 Every filter is identified by the one-byte id stored in the PackHeader (PE)
 or in each ``b_info`` block header (ELF).  The unfilter routines below follow
@@ -56,9 +55,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
+from types import MappingProxyType
+from typing import Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple
 
-from .errors import FilterError, LimitError
+from .errors import CancelledError, FilterError, LimitError
 from .reader import BytesLike, as_bytes
 
 __all__ = [
@@ -68,7 +68,6 @@ __all__ = [
     "FilterResult",
     "MAX_FILTER_SIZE",
     "SUPPORTED_FILTERS",
-    "StubHint",
     "apply_filter",
     "cto_filter_apply",
     "cto_filter_undo",
@@ -78,7 +77,6 @@ __all__ = [
     "guess_cto8",
     "guess_filter",
     "is_supported_filter",
-    "stub_filter_hint",
     "uses_marker",
     "unfilter",
 ]
@@ -95,27 +93,34 @@ _MASK32 = 0xFFFFFFFF
 _E8 = 0xE8
 _E9 = 0xE9
 
+_CancelCallback = Optional[Callable[[], bool]]
+
+
+def _build_specs() -> Dict[int, Tuple[str, int, int]]:
+    specs: Dict[int, Tuple[str, int, int]] = {}
+    for fid in range(0x11, 0x1A):
+        specs[fid] = ("ct32", 6, 0)
+    for fid in (0x24, 0x25, 0x26, 0x36, 0x46):
+        specs[fid] = ("cto", 6, 0x00FFFFFF)
+    specs[0x49] = ("ctok", 6, 0x00FFFFFF)
+    specs[0x50] = ("ct24arm_le", 8, 0x01FFFFFF)
+    specs[0x51] = ("ct24arm_be", 8, 0x01FFFFFF)
+    specs[0x52] = ("ct26arm", 8, 0x03FFFFFF)
+    specs[0x53] = ("ctarm64", 8, 0x03FFFFFF)
+    specs[0x55] = ("auipc", 8, 0x40000000)
+    for fid in range(0x80, 0x88):
+        specs[fid] = ("ctojr", 8, 0x00FFFFFF)
+    specs[0xD0] = ("ppcbxx", 8, 0)
+    return specs
+
+
 #: id -> (kind, minimum length, maximum length or 0 for unlimited).  A buffer
-#: outside these bounds is left unchanged, exactly like the reference unpacker.
-_SPECS: Dict[int, Tuple[str, int, int]] = {}
-for _fid in range(0x11, 0x1A):
-    _SPECS[_fid] = ("ct32", 6, 0)
-for _fid in (0x24, 0x25, 0x26, 0x36, 0x46):
-    _SPECS[_fid] = ("cto", 6, 0x00FFFFFF)
-_SPECS[0x49] = ("ctok", 6, 0x00FFFFFF)
-_SPECS[0x50] = ("ct24arm_le", 8, 0x01FFFFFF)
-_SPECS[0x51] = ("ct24arm_be", 8, 0x01FFFFFF)
-_SPECS[0x52] = ("ct26arm", 8, 0x03FFFFFF)
-_SPECS[0x53] = ("ctarm64", 8, 0x03FFFFFF)
-_SPECS[0x55] = ("auipc", 8, 0x40000000)
-for _fid in range(0x80, 0x88):
-    _SPECS[_fid] = ("ctojr", 8, 0x00FFFFFF)
-_SPECS[0xD0] = ("ppcbxx", 8, 0)
-del _fid
+#: outside these bounds is left unchanged, as ``upx -d`` leaves it.
+_SPECS: Mapping[int, Tuple[str, int, int]] = MappingProxyType(_build_specs())
 
 SUPPORTED_FILTERS: FrozenSet[int] = frozenset(_SPECS)
 
-FILTER_NAMES: Dict[str, str] = {
+FILTER_NAMES: Mapping[str, str] = MappingProxyType({
     "ct32": "x86 CALL/JMP (absolute)",
     "cto": "x86 CALL/JMP (marker)",
     "ctok": "x86 CALL/JMP/Jcc (marker)",
@@ -126,27 +131,73 @@ FILTER_NAMES: Dict[str, str] = {
     "ctarm64": "ARM64 B/BL/B.cond/CBZ/TBZ",
     "auipc": "RISC-V AUIPC",
     "ppcbxx": "PowerPC B/BL",
-}
+})
+
+
+def _build_x86_opcodes() -> Dict[int, FrozenSet[int]]:
+    opcodes: Dict[int, FrozenSet[int]] = {
+        0x11: frozenset({_E8}), 0x12: frozenset({_E9}), 0x13: frozenset({_E8, _E9}),
+        0x14: frozenset({_E8}), 0x15: frozenset({_E9}), 0x16: frozenset({_E8, _E9}),
+        0x17: frozenset({_E8}), 0x18: frozenset({_E9}), 0x19: frozenset({_E8, _E9}),
+        0x24: frozenset({_E8}), 0x25: frozenset({_E9}), 0x26: frozenset({_E8, _E9}),
+        0x36: frozenset({_E8, _E9}), 0x46: frozenset({_E8, _E9}),
+        0x49: frozenset({_E8, _E9, 0x0F}),
+    }
+    for fid in range(0x80, 0x88):
+        opcodes[fid] = frozenset({_E8, _E9, 0x0F})
+    return opcodes
+
 
 #: x86 opcode bytes examined per id (``0x0F`` stands for the ``0F 8x`` conditional jumps).
-_X86_OPCODES: Dict[int, FrozenSet[int]] = {
-    0x11: frozenset({_E8}), 0x12: frozenset({_E9}), 0x13: frozenset({_E8, _E9}),
-    0x14: frozenset({_E8}), 0x15: frozenset({_E9}), 0x16: frozenset({_E8, _E9}),
-    0x17: frozenset({_E8}), 0x18: frozenset({_E9}), 0x19: frozenset({_E8, _E9}),
-    0x24: frozenset({_E8}), 0x25: frozenset({_E9}), 0x26: frozenset({_E8, _E9}),
-    0x36: frozenset({_E8, _E9}), 0x46: frozenset({_E8, _E9}),
-    0x49: frozenset({_E8, _E9, 0x0F}),
-}
-for _fid in range(0x80, 0x88):
-    _X86_OPCODES[_fid] = frozenset({_E8, _E9, 0x0F})
-del _fid
+_X86_OPCODES: Mapping[int, FrozenSet[int]] = MappingProxyType(_build_x86_opcodes())
 
 #: Scanners: plain opcodes, and opcodes plus the ``8x`` byte of ``0F 8x`` (lookbehind).
+#: Every match is exactly one byte long (a lookbehind may read the byte before
+#: the search start), so windowed scans need no overlap.
 _RE_CALL = re.compile(rb"\xe8")
 _RE_JMP = re.compile(rb"\xe9")
 _RE_CALL_JMP = re.compile(rb"[\xe8\xe9]")
 _RE_JCC = re.compile(rb"[\xe8\xe9]|(?<=\x0f)[\x80-\x8f]")
 _RE_JCC_SWAPPED = re.compile(rb"[\xe8\xe9]|(?<=[\x80-\x8f])\x0f")
+
+#: Start positions examined by one C-level regex call: a scan over a large buffer
+#: is split into windows so it never holds the GIL for long and can be cancelled.
+_SCAN_WINDOW = 1 << 20
+#: Loop iterations between two polls of the cancellation callback.
+_POLL_MASK = 0xFFFF
+
+
+def _cancel(should_cancel: _CancelCallback) -> None:
+    if should_cancel is not None and should_cancel():
+        raise CancelledError("unpacking cancelled")
+
+
+def _search(
+    scan: "re.Pattern[bytes]", buf: BytesLike, pos: int, end: int, should_cancel: _CancelCallback = None
+) -> "Optional[re.Match[bytes]]":
+    """The first match of *scan* that starts in ``[pos, end)``, searched window by window.
+
+    The result is the same as one unbounded search whose match is discarded
+    when it starts at or after *end*, because every scanner matches one byte.
+    """
+    while pos < end:
+        stop = min(end, pos + _SCAN_WINDOW)
+        match = scan.search(buf, pos, stop)
+        if match is not None:
+            return match
+        _cancel(should_cancel)
+        pos = stop
+    return None
+
+
+def _finditer(
+    scan: "re.Pattern[bytes]", buf: BytesLike, start: int, end: int, should_cancel: _CancelCallback = None
+) -> "Iterator[re.Match[bytes]]":
+    """Every match of *scan* that starts in ``[start, end)``, in order, searched window by window."""
+    for lo in range(start, end, _SCAN_WINDOW):
+        _cancel(should_cancel)
+        yield from scan.finditer(buf, lo, min(end, lo + _SCAN_WINDOW))
+
 
 #: ctojr modes per kind.
 _NOFILT, _FNOMRU, _MRUFLT = 0, 1, 2
@@ -238,15 +289,17 @@ def _put_be32(buf: bytearray, pos: int, value: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _ct32(buf: bytearray, filter_id: int, addvalue: int, forward: bool) -> int:
+def _ct32(buf: bytearray, filter_id: int, addvalue: int, forward: bool, should_cancel: _CancelCallback = None) -> int:
     ops = _X86_OPCODES[filter_id]
     stored_be = 0x14 <= filter_id <= 0x16
     orig_be = 0x17 <= filter_id <= 0x19
     limit = len(buf) - 5
     scan = _scanner(ops)
     calls = 0
-    match = scan.search(buf, 0)
-    while match is not None and match.start() < limit:
+    match = _search(scan, buf, 0, limit, should_cancel)
+    while match is not None:
+        if should_cancel is not None and not calls & _POLL_MASK:
+            _cancel(should_cancel)
         i = match.start()
         a = i + 1
         if forward:
@@ -256,7 +309,7 @@ def _ct32(buf: bytearray, filter_id: int, addvalue: int, forward: bool) -> int:
             value = _be32(buf, a) if stored_be else _le32(buf, a)
             (_put_be32 if orig_be else _put_le32)(buf, a, value - a - addvalue)
         calls += 1
-        match = scan.search(buf, i + 5)
+        match = _search(scan, buf, i + 5, limit, should_cancel)
     return calls
 
 
@@ -266,7 +319,9 @@ def _cto_scan(filter_id: int, swapped: bool = False) -> "re.Pattern[bytes]":
     return _scanner(_X86_OPCODES[filter_id])
 
 
-def _unfilter_cto(buf: bytearray, filter_id: int, addvalue: int, cto8: int) -> int:
+def _unfilter_cto(
+    buf: bytearray, filter_id: int, addvalue: int, cto8: int, should_cancel: _CancelCallback = None
+) -> int:
     jcc = filter_id == 0x49
     size5 = len(buf) - 5
     cto = cto8 << 24
@@ -274,10 +329,14 @@ def _unfilter_cto(buf: bytearray, filter_id: int, addvalue: int, cto8: int) -> i
     calls = 0
     lastcall = 0
     pos = 0
+    steps = 0
     while True:
-        match = scan.search(buf, pos)
-        if match is None or match.start() >= size5:
+        match = _search(scan, buf, pos, size5, should_cancel)
+        if match is None:
             return calls
+        if should_cancel is not None and not steps & _POLL_MASK:
+            _cancel(should_cancel)
+        steps += 1
         i = match.start()
         if jcc and i == lastcall and buf[i] < 0xE8:
             pos = i + 1  # a conditional jump never starts right after a converted instruction
@@ -291,7 +350,7 @@ def _unfilter_cto(buf: bytearray, filter_id: int, addvalue: int, cto8: int) -> i
 
 
 def _filter_cto(buf: bytearray, filter_id: int, addvalue: int, cto8: Optional[int]) -> Tuple[int, int]:
-    """Packer direction of ``cto``/``ctoj``/``ctok`` (mirrors the reference algorithm)."""
+    """Packer direction of ``cto``/``ctoj``/``ctok``: the exact inverse of :func:`_unfilter_cto`."""
     jcc = filter_id == 0x49
     ops = _X86_OPCODES[filter_id]
     size = len(buf)
@@ -371,7 +430,7 @@ def _mru_update(jc: int, kh: int, mru: List[int], state: List[int]) -> None:
     state[0], state[1] = hand, tail
 
 
-def _unfilter_ctojr(buf: bytearray, filter_id: int, cto8: int) -> int:
+def _unfilter_ctojr(buf: bytearray, filter_id: int, cto8: int, should_cancel: _CancelCallback = None) -> int:
     modes = _ctojr_modes(filter_id)
     size5 = len(buf) - 5
     cto = cto8 << 24
@@ -381,10 +440,14 @@ def _unfilter_ctojr(buf: bytearray, filter_id: int, cto8: int) -> int:
     calls = 0
     lastcall = 0
     pos = 0
+    steps = 0
     while True:
-        match = scan.search(buf, pos)
-        if match is None or match.start() >= size5:
+        match = _search(scan, buf, pos, size5, should_cancel)
+        if match is None:
             return calls
+        if should_cancel is not None and not steps & _POLL_MASK:
+            _cancel(should_cancel)
+        steps += 1
         i = match.start()
         opcode = buf[i]
         which = 0 if opcode == _E8 else 1 if opcode == _E9 else 2
@@ -426,7 +489,7 @@ def _unfilter_ctojr(buf: bytearray, filter_id: int, cto8: int) -> int:
 
 
 def _filter_ctojr(buf: bytearray, filter_id: int, cto8: Optional[int]) -> Tuple[int, int]:
-    """Packer direction of ``ctojr`` (mirrors the reference algorithm)."""
+    """Packer direction of ``ctojr``: the exact inverse of :func:`_unfilter_ctojr`."""
     modes = _ctojr_modes(filter_id)
     size = len(buf)
 
@@ -512,11 +575,13 @@ def _filter_ctojr(buf: bytearray, filter_id: int, cto8: Optional[int]) -> Tuple[
 # ---------------------------------------------------------------------------
 
 
-def _arm24(buf: bytearray, big: bool, addvalue: int, direction: int) -> int:
+def _arm24(buf: bytearray, big: bool, addvalue: int, direction: int, should_cancel: _CancelCallback = None) -> int:
     calls = 0
     end = len(buf) - 4
     pos = 0
     while True:
+        if should_cancel is not None and not pos & (_POLL_MASK << 2):
+            _cancel(should_cancel)
         if pos + 4 <= len(buf):
             cond_byte = buf[pos] if big else buf[pos + 3]
             if cond_byte & 0x0F == 0x0B:
@@ -535,11 +600,13 @@ def _arm24(buf: bytearray, big: bool, addvalue: int, direction: int) -> int:
             return calls
 
 
-def _arm26(buf: bytearray, addvalue: int, direction: int) -> int:
+def _arm26(buf: bytearray, addvalue: int, direction: int, should_cancel: _CancelCallback = None) -> int:
     calls = 0
     end = len(buf) - 4
     pos = 0
     while True:
+        if should_cancel is not None and not pos & (_POLL_MASK << 2):
+            _cancel(should_cancel)
         if pos + 4 <= len(buf) and buf[pos + 3] & 0x7C == 0x14:
             word = _le32(buf, pos)
             field = (word + direction * ((pos >> 2) + addvalue)) & 0x03FFFFFF
@@ -550,9 +617,11 @@ def _arm26(buf: bytearray, addvalue: int, direction: int) -> int:
             return calls
 
 
-def _arm64(buf: bytearray, addvalue: int, direction: int) -> int:
+def _arm64(buf: bytearray, addvalue: int, direction: int, should_cancel: _CancelCallback = None) -> int:
     calls = 0
     for pos in range(0, len(buf) - 3, 4):
+        if should_cancel is not None and not pos & (_POLL_MASK << 2):
+            _cancel(should_cancel)
         word = _le32(buf, pos)
         delta = direction * (pos >> 2)
         if (word >> 26) & 0x1F == 0x05:  # B, BL
@@ -574,10 +643,12 @@ _PPC_W_CTO = 4
 _PPC_LIMIT = 1 << 22
 
 
-def _unfilter_ppc(buf: bytearray, addvalue: int, cto8: int) -> int:
+def _unfilter_ppc(buf: bytearray, addvalue: int, cto8: int, should_cancel: _CancelCallback = None) -> int:
     calls = 0
     last = min(len(buf) - 4, _PPC_LIMIT)
     for pos in range(0, last + 1, 4):
+        if should_cancel is not None and not pos & (_POLL_MASK << 2):
+            _cancel(should_cancel)
         word = _be32(buf, pos)
         if word >> 26 != 18:
             continue
@@ -642,11 +713,15 @@ def _s32(value: int) -> int:
     return value - (1 << 32) if value & 0x80000000 else value
 
 
-def _unfilter_auipc(buf: bytearray) -> int:
+def _unfilter_auipc(buf: bytearray, should_cancel: _CancelCallback = None) -> int:
     calls = 0
     size = len(buf) - 8
     pos = 0
+    steps = 0
     while pos <= size:
+        if should_cancel is not None and not steps & _POLL_MASK:
+            _cancel(should_cancel)
+        steps += 1
         word1 = _le32(buf, pos)
         if word1 & 0x7F != 0x17:
             pos += _rv_ilen(word1)
@@ -711,37 +786,43 @@ def _filter_auipc(buf: bytearray) -> int:
 # ---------------------------------------------------------------------------
 
 
-def unfilter(data: BytesLike, filter_id: int, addvalue: int = 0, cto8: int = 0) -> bytes:
-    """Undo filter *filter_id* (the reference unpacker's ``Filter::unfilter``).
+def unfilter(
+    data: BytesLike, filter_id: int, addvalue: int = 0, cto8: int = 0, *, should_cancel: _CancelCallback = None
+) -> bytes:
+    """Undo filter *filter_id*.
 
     *addvalue* is the filter base and *cto8* the marker byte recorded by the
     packer.  Buffers outside the filter's size bounds are returned unchanged.
+    *should_cancel* is polled regularly; returning True raises
+    :class:`~.errors.CancelledError`.
     """
-    return _unfilter_counted(data, filter_id, addvalue, cto8)[0]
+    return _unfilter_counted(data, filter_id, addvalue, cto8, should_cancel=should_cancel)[0]
 
 
-def _unfilter_counted(data: BytesLike, filter_id: int, addvalue: int, cto8: int) -> Tuple[bytes, int]:
+def _unfilter_counted(
+    data: BytesLike, filter_id: int, addvalue: int, cto8: int, *, should_cancel: _CancelCallback = None
+) -> Tuple[bytes, int]:
     buf = bytearray(as_bytes(data))
     _validate(len(buf), addvalue, cto8)
     kind = filter_kind(filter_id)
     if not _in_bounds(filter_id, len(buf)):
         return bytes(buf), 0
     if kind == "ct32":
-        calls = _ct32(buf, filter_id, addvalue, False)
+        calls = _ct32(buf, filter_id, addvalue, False, should_cancel)
     elif kind in ("cto", "ctok"):
-        calls = _unfilter_cto(buf, filter_id, addvalue, cto8)
+        calls = _unfilter_cto(buf, filter_id, addvalue, cto8, should_cancel)
     elif kind == "ctojr":
-        calls = _unfilter_ctojr(buf, filter_id, cto8)
+        calls = _unfilter_ctojr(buf, filter_id, cto8, should_cancel)
     elif kind in ("ct24arm_le", "ct24arm_be"):
-        calls = _arm24(buf, kind == "ct24arm_be", addvalue, -1)
+        calls = _arm24(buf, kind == "ct24arm_be", addvalue, -1, should_cancel)
     elif kind == "ct26arm":
-        calls = _arm26(buf, addvalue, -1)
+        calls = _arm26(buf, addvalue, -1, should_cancel)
     elif kind == "ctarm64":
-        calls = _arm64(buf, addvalue, -1)
+        calls = _arm64(buf, addvalue, -1, should_cancel)
     elif kind == "auipc":
-        calls = _unfilter_auipc(buf)
+        calls = _unfilter_auipc(buf, should_cancel)
     else:
-        calls = _unfilter_ppc(buf, addvalue, cto8)
+        calls = _unfilter_ppc(buf, addvalue, cto8, should_cancel)
     return bytes(buf), calls
 
 
@@ -811,44 +892,46 @@ def cto_filter_apply(
     return apply_filter(data, filter_id, start_addr, cto8)
 
 
-#: Candidate filters per PE/COFF machine, in the packer's order of preference.
-_GUESS_CANDIDATES: Dict[int, Tuple[int, ...]] = {
+#: Candidate filters per PE/COFF machine; when two score alike, the earlier one is chosen.
+_GUESS_CANDIDATES: Mapping[int, Tuple[int, ...]] = MappingProxyType({
     0x014C: (0x26, 0x24, 0x49, 0x46, 0x16, 0x13, 0x14, 0x11, 0x25, 0x15, 0x12),
     0x8664: (0x49,),
-    0x01C0: (0x50,), 0x01C2: (0x50,), 0x01C4: (0x50,),
     0xAA64: (0x52, 0x53),
-}
+})
 _MIN_BRANCHES = 16
-#: Fewer branches suffice to choose between the candidates of a recognised loader loop.
-_MIN_CONFIRMED_BRANCHES = 4
 #: Candidates scoring within this share of branches of the best one count as ties.
 _GUESS_MARGIN = 0.02
 #: Least improvement over the unfiltered input for a guess to be accepted.
 _GUESS_MIN_GAIN = 0.05
 
 
-def _branch_score(code: bytes, machine: int, scan: "re.Pattern[bytes]" = _RE_CALL_JMP) -> Tuple[float, int]:
+def _branch_score(
+    code: bytes,
+    machine: int,
+    scan: "Optional[re.Pattern[bytes]]" = None,
+    *,
+    should_cancel: _CancelCallback = None,
+) -> Tuple[float, int]:
     """Fraction of call/branch instructions whose target lies inside *code*.
 
     *scan* selects the x86 opcodes that are examined (CALL and JMP by default).
     """
+    if scan is None:
+        scan = _RE_CALL_JMP
     size = len(code)
     inside = total = 0
     if machine in (0x014C, 0x8664):
-        for match in scan.finditer(code, 0, max(0, size - 5)):
+        for match in _finditer(scan, code, 0, max(0, size - 5), should_cancel):
+            if should_cancel is not None and not total & _POLL_MASK:
+                _cancel(should_cancel)
             pos = match.start()
             total += 1
             target = pos + 5 + int.from_bytes(code[pos + 1 : pos + 5], "little", signed=True)
             inside += 0 <= target < size
-    elif machine in (0x01C0, 0x01C2, 0x01C4):
-        for pos in range(0, size - 3, 4):
-            if code[pos + 3] == 0xEB:
-                disp = int.from_bytes(code[pos : pos + 3], "little")
-                disp -= (disp & 0x800000) << 1
-                total += 1
-                inside += 0 <= pos + 8 + 4 * disp < size
     elif machine == 0xAA64:
         for pos in range(0, size - 3, 4):
+            if should_cancel is not None and not pos & (_POLL_MASK << 2):
+                _cancel(should_cancel)
             word = int.from_bytes(code[pos : pos + 4], "little")
             if word & 0xFC000000 == 0x94000000:  # BL
                 disp = word & 0x03FFFFFF
@@ -863,116 +946,22 @@ def _branch_score(code: bytes, machine: int, scan: "re.Pattern[bytes]" = _RE_CAL
     return (inside / total if total else 0.0), total
 
 
-#: Byte patterns of the i386 PE loader's unfilter loops (``cjt32`` / ``ctok32`` in the UPX stub sources).
-_STUB_CTO = re.compile(rb"\x80\x3f(.)\x75", re.S)  # cmp byte [edi], cto8 ; jnz
-_STUB_CTOK = re.compile(rb"\x8b\x07\x2c(.)\x75", re.S)  # mov eax, [edi] ; sub al, cto8 ; jnz
-_STUB_JCC = b"\x80\x7f\xfe\x0f"  # cmp byte [edi-2], 0x0F
-#: ``CALLTR00`` (the ids with ``id & 0xf`` divisible by 3: CALL and JMP):
-#: ``sub al, 0xE8 ; cmp al, 1 ; ja``.
-_STUB_E8E9 = b"\x2c\xe8\x3c\x01\x77"
-#: ``CALLTR10`` + ``CALLTRE8`` / ``CALLTRE9`` (one opcode only): ``mov al, 0xE8 / 0xE9 ; repnz scasb ; jnz``.
-_STUB_E8 = b"\xb0\xe8\xf2\xae\x75"
-_STUB_E9 = b"\xb0\xe9\xf2\xae\x75"
-_CT32_FIRST = (0x16, 0x13, 0x14, 0x11, 0x15, 0x12)
-#: Candidates per opcode set found in the loader: (marker filters, plain ct32 filters).
-#: "single" means no CALL+JMP loop was found, which rules out 0x13/0x16; as no
-#: complete loop was recognised either, the marker filters stay as a fallback
-#: (a modified loader, or loader code that is not where it is expected).
-_STUB_FAMILIES: Dict[str, Tuple[Tuple[int, ...], Tuple[int, ...]]] = {
-    "e8e9": ((0x26,), (0x16, 0x13)),
-    "e8": ((0x24,), (0x14, 0x11)),
-    "e9": ((0x25,), (0x15, 0x12)),
-    "single": ((0x24, 0x25, 0x26), (0x14, 0x11, 0x15, 0x12, 0x26, 0x24, 0x49, 0x46, 0x25)),
-}
-
-
-def _stub_opcodes(code: bytes) -> str:
-    """Which branch opcodes the i386 unfilter loop examines (see :data:`_STUB_FAMILIES`)."""
-    if _STUB_E8E9 in code:
-        return "e8e9"
-    has_e8 = _STUB_E8 in code
-    has_e9 = _STUB_E9 in code
-    if has_e8 != has_e9:
-        return "e8" if has_e8 else "e9"
-    # No CALL+JMP loop: the stub was built for a single-opcode filter
-    # (or for none at all, which the score threshold of guess_filter rejects).
-    return "single"
-
-
-class StubHint(NamedTuple):
-    """What the i386 loader code reveals about the filter (see :func:`stub_filter_hint`)."""
-
-    #: The filters this loader can undo, in the packer's order of preference.
-    candidates: Tuple[int, ...]
-    #: The marker byte compared by the loop (``None`` for the plain ``ct32`` filters).
-    cto8: Optional[int] = None
-    #: True when a complete unfilter loop was recognised: the code is known to
-    #: be filtered, and with a single candidate the filter is known exactly.
-    confirmed: bool = False
-
-
-def stub_filter_hint(stub: BytesLike, machine: int) -> Optional[StubHint]:
-    """Candidate filters (and the marker byte) read from the loader code of an i386 PE file.
-
-    The UPX loader assembles its unfilter loop from per-filter pieces, and only
-    includes one when the code was filtered: a ``cmp byte [edi], cto8`` marker
-    test for the 0x24-0x26 filters, the ``ctok32`` loop for 0x46/0x49,
-    ``sub al, 0xE8 ; cmp al, 1 ; ja`` when both CALL and JMP are converted
-    (0x13/0x16/0x26) and ``mov al, 0xE8/0xE9 ; repnz scasb`` when only one of
-    them is (0x11/0x14/0x24 and 0x12/0x15/0x25).  Without a CALL+JMP loop the
-    CALL+JMP ``ct32`` filters 0x13/0x16 are ruled out, so a 0x11 file is not
-    mistaken for 0x13 (both score alike).  Returns ``None`` for other machines
-    and when no loader code is available.
-    """
-    if machine != 0x014C:
-        return None
-    code = as_bytes(stub)
-    if not code:
-        return None
-    family = _stub_opcodes(code)
-    markers, plain = _STUB_FAMILIES[family]
-    match = _STUB_CTO.search(code)
-    if match:
-        return StubHint(markers, match.group(1)[0], family != "single")
-    match = _STUB_CTOK.search(code)
-    if match:
-        return StubHint((0x49,) if _STUB_JCC in code else (0x46,), match.group(1)[0], True)
-    return StubHint(plain, None, family != "single")
-
-
-def _score_scan(candidates: Tuple[int, ...]) -> "re.Pattern[bytes]":
-    """The x86 opcodes to score: only CALL (or only JMP) when every candidate converts just that one.
-
-    Scoring the other opcode as well would dilute the signal with branches no
-    candidate touches (a file with few JMPs filtered by 0x12 barely moves the
-    combined score).
-    """
-    sets = {_X86_OPCODES.get(fid) for fid in candidates}
-    if sets == {frozenset({_E8})}:
-        return _RE_CALL
-    if sets == {frozenset({_E9})}:
-        return _RE_JMP
-    return _RE_CALL_JMP
-
-
 def guess_filter(
     code: BytesLike,
     addvalue: int,
     machine: int,
-    hint: Optional[StubHint] = None,
+    *,
+    should_cancel: _CancelCallback = None,
 ) -> Optional[Tuple[int, int, bytes]]:
     """Find the filter of a PE code section whose PackHeader is gone.
 
     Every candidate filter for *machine* is undone (with :func:`guess_cto8`
     for marker filters) and scored by the share of calls and jumps whose
     target lies inside the code.  Candidates within a small margin of the best
-    score count as equal and the earlier one (the packer's preference) wins.
-    A loader-code *hint* from :func:`stub_filter_hint` limits the candidates
-    to the filters that loader can undo (and supplies their marker byte): the
-    branch score alone cannot tell 0x11 (CALL only) from 0x13 (CALL and JMP),
-    for example, because a plain JMP displacement read as an absolute target
-    also lands inside the code.  A confirmed hint with a single candidate
-    names the filter outright and is applied without scoring.  Returns
+    score count as equal and the earlier one wins.  The score alone cannot
+    always tell related filters apart (0x11 converts CALL only, 0x13 CALL and
+    JMP, and a plain JMP displacement read as an absolute target can also
+    land inside the code), so the result is a guess.  Returns
     ``(filter_id, cto8, unfiltered)`` when the winner clearly beats the
     unfiltered input, else ``None``.
     """
@@ -980,52 +969,35 @@ def guess_filter(
     candidates = _GUESS_CANDIDATES.get(machine)
     if not candidates or len(buf) > MAX_FILTER_SIZE:
         return None
-    marker: Optional[int] = None
-    confirmed = False
-    if hint is not None:
-        preferred, marker, confirmed = hint
-        candidates = tuple(fid for fid in preferred if fid in candidates)
-        if not candidates:
-            return None
-        if confirmed and len(candidates) == 1 and (marker is not None or filter_kind(candidates[0]) == "ct32"):
-            # The loader undoes exactly this filter: do what it does.
-            fid = candidates[0]
-            cto8 = 0 if marker is None else marker
-            try:
-                return fid, cto8, unfilter(buf, fid, addvalue, cto8)
-            except (FilterError, LimitError):  # pragma: no cover - inputs are validated above
-                return None
-    scan = _score_scan(candidates)
-    baseline, total = _branch_score(buf, machine, scan)
-    if total < (_MIN_CONFIRMED_BRANCHES if confirmed else _MIN_BRANCHES):
+    baseline, total = _branch_score(buf, machine, _RE_CALL_JMP, should_cancel=should_cancel)
+    if total < _MIN_BRANCHES:
         return None
     scored = []
     for fid in candidates:
+        _cancel(should_cancel)
         cto8 = 0
         if filter_kind(fid) in ("cto", "ctok", "ctojr"):
-            guessed = marker if marker is not None else guess_cto8(buf, fid)
+            guessed = guess_cto8(buf, fid, should_cancel=should_cancel)
             if guessed is None:
                 continue
             cto8 = guessed
         try:
-            out = unfilter(buf, fid, addvalue, cto8)
+            out = unfilter(buf, fid, addvalue, cto8, should_cancel=should_cancel)
         except (FilterError, LimitError):  # pragma: no cover - inputs are validated above
             continue
-        scored.append((_branch_score(out, machine, scan)[0], fid, cto8, out))
+        scored.append((_branch_score(out, machine, _RE_CALL_JMP, should_cancel=should_cancel)[0], fid, cto8, out))
     if not scored:  # pragma: no cover - some candidate always examines the scanned opcodes
         return None
     top = max(item[0] for item in scored)
     score, fid, cto8, out = next(item for item in scored if item[0] >= top - _GUESS_MARGIN)
-    # A recognised unfilter loop proves the code is filtered, so any clear
-    # improvement will do; otherwise the winner must also close a good part
-    # of the gap to a perfect score (unfiltered code already scores high).
-    needed = _GUESS_MIN_GAIN if confirmed else max(_GUESS_MIN_GAIN, (1.0 - baseline) * 0.3)
-    if score - baseline < needed:
+    # The winner must also close a good part of the gap to a perfect score
+    # (unfiltered code already scores high).
+    if score - baseline < max(_GUESS_MIN_GAIN, (1.0 - baseline) * 0.3):
         return None
     return fid, cto8, out
 
 
-def guess_cto8(data: BytesLike, filter_id: int) -> Optional[int]:
+def guess_cto8(data: BytesLike, filter_id: int, *, should_cancel: _CancelCallback = None) -> Optional[int]:
     """Estimate the marker byte of an x86 marker-filtered buffer.
 
     Returns the byte that most often follows an examined opcode (ties resolve
@@ -1037,14 +1009,14 @@ def guess_cto8(data: BytesLike, filter_id: int) -> Optional[int]:
     buf = data if isinstance(data, (bytes, bytearray)) else as_bytes(data)
     limit = len(buf) - 5
     counts = [0] * 256
-    seen = False
+    seen = 0
     scan = _cto_scan(filter_id, swapped=filter_kind(filter_id) == "ctojr")
-    for match in scan.finditer(buf):
+    for match in _finditer(scan, buf, 0, max(0, limit), should_cancel):
+        if should_cancel is not None and not seen & _POLL_MASK:
+            _cancel(should_cancel)
         pos = match.start()
-        if pos >= limit:
-            break
         counts[buf[pos + 1]] += 1
-        seen = True
+        seen += 1
     if not seen:
         return None
     return max(range(256), key=lambda value: (counts[value], -value))

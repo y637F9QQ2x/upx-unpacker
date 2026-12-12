@@ -1,8 +1,8 @@
 """Programmatic ELF fixtures: an original-file builder and a UPX-style packer.
 
-The packer writes the layout of real UPX 3.9x-5.x output for executables
-(``PackLinuxElf::pack2/pack3``), worked out independently of the unpacker
-under test and checked against real UPX output in ``tests/corpus``:
+The packer writes the layout of real UPX 3.9x-5.x output for executables,
+worked out independently of the unpacker under test and checked against
+real UPX output (the opt-in corpus, see ``tests/corpus/PROVENANCE.md``):
 
 * packed ELF header + two program headers (a ``C_BASE`` PT_LOAD and a
   ``C_TEXT`` PT_LOAD that covers the compressed data and the loader);
@@ -196,7 +196,9 @@ def pack_elf(
     lsize: int = 0x180,
     p_filesize: Optional[int] = None,
     p_blocksize: Optional[int] = None,
+    packed_base: Optional[int] = None,
 ) -> PackedELF:
+    """Pack an executable; *packed_base* moves the packed file's PT_LOADs (default 0x800000 / 0xC000000)."""
     is64, e, machine, head, phdrs = _parse_phdrs(original)
     be = e == ">"
     if fmt is None:
@@ -270,7 +272,7 @@ def pack_elf(
         if len(body) & 4:
             body += bytes(4)
         body += struct.pack(e + "II", p_off + 12, len(body))
-        sz_pack2 = len(body)
+        loaded = len(body)
         loader_start = len(body)
         body += loader
         gap_offset = len(body)
@@ -281,7 +283,7 @@ def pack_elf(
         body += bytes(align(len(body), 4) - len(body))
         loader_start = len(body)
         body += loader
-        sz_pack2 = loader_start
+        loaded = loader_start
     body += bytes(align(len(body), 4) - len(body))
     trailer = b""
     if not strip_trailer:
@@ -290,13 +292,13 @@ def pack_elf(
                         len(original), 0, 0, magic=magic, big=fmt >= 128)
         trailer = ph + struct.pack(e + "I", p_off)
     total = len(body) + len(trailer)
-    base = 0x800000 if is64 else 0xC000000
+    base = packed_base if packed_base is not None else (0x800000 if is64 else 0xC000000)
     ident = b"\x7fELF" + bytes((2 if is64 else 1, 2 if be else 1, 1, 0)) + bytes(8)
     if loader_between:
         text_va = base + 0x100000
         entry = text_va + loader_start + 24
         phdr_bytes = _phdr(e, is64, 1, PF_R | PF_W, 0, base, 0x1000, 0x80000, PAGE)
-        phdr_bytes += _phdr(e, is64, 1, PF_R | PF_X, 0, text_va, sz_pack2 + lsize, sz_pack2 + lsize, PAGE)
+        phdr_bytes += _phdr(e, is64, 1, PF_R | PF_X, 0, text_va, loaded + lsize, loaded + lsize, PAGE)
     else:
         entry = base + loader_start + 8
         phdr_bytes = _phdr(e, is64, 1, PF_R | PF_X, 0, base, total, total, PAGE)
@@ -390,9 +392,12 @@ class PackedShlib:
 
 
 def pack_shlib(lib: BuiltShlib, method: int = 8, *, blocksize: int = 0x800, old_style: bool = False,
-               android: bool = False, asl_bit: bool = False, lsize: int = 0x100,
-               mismatched_rela: bool = False, no_null: bool = False) -> PackedShlib:
-    """Pack *lib* like ``PackLinuxElf{32,64}::pack2_shlib``/``pack3`` (new or old style)."""
+               android: bool = False, asl_bit: bool = False, lsize: int = 0x100) -> PackedShlib:
+    """Pack *lib* in the shared-library layout of real UPX output (new or old style).
+
+    With ``lib.init_array`` the loader is only made reachable through
+    ``DT_INIT_ARRAY[0]`` (the unpacker reports that it does not undo this).
+    """
     original = lib.data
     is64, be = lib.is64, lib.big_endian
     e = ">" if be else "<"
@@ -432,20 +437,6 @@ def pack_shlib(lib: BuiltShlib, method: int = 8, *, blocksize: int = 0x800, old_
     tags = entries[0::2]
     if lib.init_array:
         wdata[0:word] = cpr_entry.to_bytes(word, order)
-        null_k = tags.index(DT_NULL)
-        if no_null:
-            for k in range(null_k, len(tags)):
-                wdata[dyn_rel + 2 * k * word : dyn_rel + (2 * k + 1) * word] = (0x99).to_bytes(word, order)
-        else:
-            pos = dyn_rel + (2 * null_k + 1) * word
-            wdata[pos : pos + word] = (0x300).to_bytes(word, order)
-        shift = 8 if mismatched_rela else 0
-        if is64:
-            packed[0x300:0x318] = struct.pack(e + "QQq", DYN_VA + shift, 8, cpr_entry)
-            packed[0x200:0x218] = struct.pack(e + "IIQQ", DYN_VA, 0, 8, lib.init_va)
-        else:
-            packed[0x300:0x308] = struct.pack(e + "II", DYN_VA + shift, 8)
-            packed[0x200:0x210] = struct.pack(e + "IIII", DYN_VA, 8, 0, 0)
     else:
         k = tags.index(DT_INIT)
         pos = dyn_rel + (2 * k + 1) * word
@@ -463,11 +454,11 @@ def pack_shlib(lib: BuiltShlib, method: int = 8, *, blocksize: int = 0x800, old_
     pos += pad
     loader_offset = pos
     loader = bytearray()
-    if (pos & 4) == 0:  # pack3: t = (4 & len) ^ 4 for shared libraries
+    if (pos & 4) == 0:  # shared libraries: the loader words start 4 bytes past an 8-byte boundary
         loader += bytes(4)
     words = [p_off + 12 + (1 if asl_bit else 0), pos, lib.init_va, XCT_OFF, l_off]
     loader += b"".join(struct.pack(e + "I", w) for w in words)
-    sz_pack2 = loader_offset + len(loader)
+    loaded = loader_offset + len(loader)
     loader += bytes((k * 13) & 0xFF for k in range(lsize - len(loader)))
     body += loader + serialise(gaps) + struct.pack(e + "I", 0) + b"UPX!" + bytes(4)
     l_info = struct.pack(e + "I", 0) + b"UPX!" + struct.pack(e + "H", lsize) + bytes((13, fmt))
@@ -480,7 +471,7 @@ def pack_shlib(lib: BuiltShlib, method: int = 8, *, blocksize: int = 0x800, old_
     trailer = packheader(13, fmt, method, 8, u_adler, c_adler, 0x10000, 0x8000, len(original), 0, 0, big=fmt >= 128)
     packed += trailer + struct.pack(e + "I", p_off)
     ehsize, phentsize = (64, 56) if is64 else (52, 32)
-    packed[24 : 24 + word] = sz_pack2.to_bytes(word, order)  # e_entry: the debugging aid UPX writes
+    packed[24 : 24 + word] = loaded.to_bytes(word, order)  # e_entry: the end of the loader words
     for index, (p_type, flags, _, _) in enumerate(phdrs):
         base = ehsize + phentsize * index
         if p_type == 1 and flags & PF_W:
@@ -493,7 +484,7 @@ def pack_shlib(lib: BuiltShlib, method: int = 8, *, blocksize: int = 0x800, old_
     if android:  # section headers present and the low bit of the 5th word before e_entry set
         struct.pack_into(e + ("Q" if is64 else "I"), packed, 40 if is64 else 32, 0x40)
         struct.pack_into(e + "HH", packed, 58 if is64 else 46, 64 if is64 else 40, 1)
-        struct.pack_into(e + "I", packed, sz_pack2 - 20, 1)
+        struct.pack_into(e + "I", packed, loaded - 20, 1)
     return PackedShlib(bytes(packed), original, p_off, loader_offset)
 
 

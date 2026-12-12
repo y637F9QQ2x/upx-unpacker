@@ -1,4 +1,10 @@
-"""Access to the real-UPX corpus in ``tests/corpus`` (see ``corpus/manifest.json``).
+"""Access to the opt-in real-UPX corpus described by ``tests/corpus/manifest.json``.
+
+The packed samples are not part of this repository: they contain UPX's own
+loader code (GPL-2.0-or-later with the UPX exception) and C runtime startup
+code.  Set ``UPX_UNPACKER_CORPUS`` to a directory that holds them (one
+xz-compressed ``<name>.xz`` file per manifest entry) to run the checks in
+``test_corpus.py``; see ``corpus/PROVENANCE.md``.
 
 The normalisation is written against the PE format directly, without the code
 under test, so a sample's expected hash does not depend on the unpacker.
@@ -15,6 +21,8 @@ from typing import Dict, Iterable, List
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORPUS_DIR = os.path.join(HERE, "corpus")
+ENV_VAR = "UPX_UNPACKER_CORPUS"
+SAMPLES_DIR = os.environ.get(ENV_VAR, "")
 with open(os.path.join(CORPUS_DIR, "manifest.json"), encoding="utf-8") as _handle:
     MANIFEST = json.load(_handle)
 SAMPLES: List[dict] = MANIFEST["samples"]
@@ -31,10 +39,19 @@ NORMALIZE_FIELDS = {
 }
 
 
+def available() -> bool:
+    """True when ``UPX_UNPACKER_CORPUS`` names a directory."""
+    return bool(SAMPLES_DIR) and os.path.isdir(SAMPLES_DIR)
+
+
+def sample_path(entry: dict) -> str:
+    return os.path.join(SAMPLES_DIR, entry["file"])
+
+
 def load(entry: dict) -> bytes:
-    with open(os.path.join(CORPUS_DIR, entry["file"]), "rb") as handle:
+    with open(sample_path(entry), "rb") as handle:
         data = lzma.decompress(handle.read())
-    assert hashlib.sha256(data).hexdigest() == entry["packed_sha256"]
+    assert hashlib.sha256(data).hexdigest() == entry["packed_sha256"], f"{entry['file']} is not the recorded sample"
     return data
 
 

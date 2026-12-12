@@ -1,9 +1,9 @@
 {
- "about": "Real UPX output used to validate the unpacker. The original programs were generated from the sources described in tools/ (synthetic code, no third-party content) and packed with the official UPX release binaries 3.96, 4.2.4 and 5.3.1. expected_sha256 is the SHA-256 of the reference output of 'upx -d' from the same release, after zeroing the fields listed in 'normalize' in both files (see tests/_corpus.py): the PE checksum, which this plugin recomputes; for UPX 4.2.4 the debug directory entry, which that release clears; and for UPX 3.96 also SizeOfHeaders (3.96 writes 0x1000) and, for EXE files, the base-relocation directory entry and .reloc contents, which 3.96 leaves empty while this plugin restores them as in the original file. Samples are stored xz-compressed.",
+ "about": "Real UPX output used to validate the unpacker (opt-in: the packed files are not distributed with this repository because they contain UPX's own loader code, GPL-2.0-or-later with the UPX exception; set UPX_UNPACKER_CORPUS to a directory holding them, see PROVENANCE.md). The original programs were generated from the sources described in tools/ (synthetic code, no third-party content) and packed with the official UPX release binaries 3.96, 4.2.4 and 5.3.1. 'file' is the name of the xz-compressed packed file and packed_sha256 the SHA-256 of its decompressed contents. expected_sha256 is the SHA-256 of the reference output of 'upx -d' from the same release, after zeroing the fields listed in 'normalize' in both files (see tests/_corpus.py): the PE checksum, which this plugin recomputes; for UPX 4.2.4 the debug directory entry, which that release clears; and for UPX 3.96 also SizeOfHeaders (3.96 writes 0x1000) and, for EXE files, the base-relocation directory entry and .reloc contents, which 3.96 leaves empty while this plugin restores them as in the original file.",
  "samples": [
   {
    "name": "amd64_exec__5.3.1__nrv2d",
-   "file": "samples/amd64_exec__5.3.1__nrv2d.xz",
+   "file": "amd64_exec__5.3.1__nrv2d.xz",
    "original": "amd64_exec",
    "upx": "5.3.1",
    "options": "--nrv2d -1",
@@ -16,7 +16,7 @@
   },
   {
    "name": "amd64_exec__4.2.4__lzma",
-   "file": "samples/amd64_exec__4.2.4__lzma.xz",
+   "file": "amd64_exec__4.2.4__lzma.xz",
    "original": "amd64_exec",
    "upx": "4.2.4",
    "options": "--lzma",
@@ -29,7 +29,7 @@
   },
   {
    "name": "amd64_exec__3.96__def",
-   "file": "samples/amd64_exec__3.96__def.xz",
+   "file": "amd64_exec__3.96__def.xz",
    "original": "amd64_exec",
    "upx": "3.96",
    "options": "",
@@ -42,7 +42,7 @@
   },
   {
    "name": "amd64_pie__5.3.1__def",
-   "file": "samples/amd64_pie__5.3.1__def.xz",
+   "file": "amd64_pie__5.3.1__def.xz",
    "original": "amd64_pie",
    "upx": "5.3.1",
    "options": "",
@@ -55,7 +55,7 @@
   },
   {
    "name": "amd64_nosep__4.2.4__nrv2b",
-   "file": "samples/amd64_nosep__4.2.4__nrv2b.xz",
+   "file": "amd64_nosep__4.2.4__nrv2b.xz",
    "original": "amd64_nosep",
    "upx": "4.2.4",
    "options": "--nrv2b -9",
@@ -68,7 +68,7 @@
   },
   {
    "name": "amd64_lib.so__5.3.1__def",
-   "file": "samples/amd64_lib.so__5.3.1__def.xz",
+   "file": "amd64_lib.so__5.3.1__def.xz",
    "original": "amd64_lib.so",
    "upx": "5.3.1",
    "options": "",
@@ -81,7 +81,7 @@
   },
   {
    "name": "i386_exec__5.3.1__def",
-   "file": "samples/i386_exec__5.3.1__def.xz",
+   "file": "i386_exec__5.3.1__def.xz",
    "original": "i386_exec",
    "upx": "5.3.1",
    "options": "",
@@ -94,7 +94,7 @@
   },
   {
    "name": "i386_exec__4.2.4__nrv2d",
-   "file": "samples/i386_exec__4.2.4__nrv2d.xz",
+   "file": "i386_exec__4.2.4__nrv2d.xz",
    "original": "i386_exec",
    "upx": "4.2.4",
    "options": "--nrv2d -1",
@@ -107,7 +107,7 @@
   },
   {
    "name": "i386_exec__5.3.1__lclp",
-   "file": "samples/i386_exec__5.3.1__lclp.xz",
+   "file": "i386_exec__5.3.1__lclp.xz",
    "original": "i386_exec",
    "upx": "5.3.1",
    "options": "--lzma --crp-lzma-lc=6 --crp-lzma-lp=1",
@@ -120,7 +120,7 @@
   },
   {
    "name": "i386_lib.so__4.2.4__def",
-   "file": "samples/i386_lib.so__4.2.4__def.xz",
+   "file": "i386_lib.so__4.2.4__def.xz",
    "original": "i386_lib.so",
    "upx": "4.2.4",
    "options": "",
@@ -133,7 +133,7 @@
   },
   {
    "name": "arm_exec__5.3.1__def",
-   "file": "samples/arm_exec__5.3.1__def.xz",
+   "file": "arm_exec__5.3.1__def.xz",
    "original": "arm_exec",
    "upx": "5.3.1",
    "options": "",
@@ -146,7 +146,7 @@
   },
   {
    "name": "armeb_exec__5.3.1__f51",
-   "file": "samples/armeb_exec__5.3.1__f51.xz",
+   "file": "armeb_exec__5.3.1__f51.xz",
    "original": "armeb_exec",
    "upx": "5.3.1",
    "options": "--filter=0x51",
@@ -159,7 +159,7 @@
   },
   {
    "name": "arm64_exec__5.3.1__nrv2d",
-   "file": "samples/arm64_exec__5.3.1__nrv2d.xz",
+   "file": "arm64_exec__5.3.1__nrv2d.xz",
    "original": "arm64_exec",
    "upx": "5.3.1",
    "options": "--nrv2d -1",
@@ -172,7 +172,7 @@
   },
   {
    "name": "arm64_exec__5.3.1__f53",
-   "file": "samples/arm64_exec__5.3.1__f53.xz",
+   "file": "arm64_exec__5.3.1__f53.xz",
    "original": "arm64_exec",
    "upx": "5.3.1",
    "options": "--filter=0x53",
@@ -185,7 +185,7 @@
   },
   {
    "name": "ppc32_exec__5.3.1__fd0",
-   "file": "samples/ppc32_exec__5.3.1__fd0.xz",
+   "file": "ppc32_exec__5.3.1__fd0.xz",
    "original": "ppc32_exec",
    "upx": "5.3.1",
    "options": "--filter=0xd0",
@@ -198,7 +198,7 @@
   },
   {
    "name": "ppc64_exec__4.2.4__brute",
-   "file": "samples/ppc64_exec__4.2.4__brute.xz",
+   "file": "ppc64_exec__4.2.4__brute.xz",
    "original": "ppc64_exec",
    "upx": "4.2.4",
    "options": "--brute",
@@ -211,7 +211,7 @@
   },
   {
    "name": "ppc64le_exec__5.3.1__fd0",
-   "file": "samples/ppc64le_exec__5.3.1__fd0.xz",
+   "file": "ppc64le_exec__5.3.1__fd0.xz",
    "original": "ppc64le_exec",
    "upx": "5.3.1",
    "options": "--filter=0xd0",
@@ -224,7 +224,7 @@
   },
   {
    "name": "mips_exec__5.3.1__lzma",
-   "file": "samples/mips_exec__5.3.1__lzma.xz",
+   "file": "mips_exec__5.3.1__lzma.xz",
    "original": "mips_exec",
    "upx": "5.3.1",
    "options": "--lzma",
@@ -237,7 +237,7 @@
   },
   {
    "name": "mipsel_exec__3.96__def",
-   "file": "samples/mipsel_exec__3.96__def.xz",
+   "file": "mipsel_exec__3.96__def.xz",
    "original": "mipsel_exec",
    "upx": "3.96",
    "options": "",
@@ -250,7 +250,7 @@
   },
   {
    "name": "riscv64_exec__5.3.1__f55",
-   "file": "samples/riscv64_exec__5.3.1__f55.xz",
+   "file": "riscv64_exec__5.3.1__f55.xz",
    "original": "riscv64_exec",
    "upx": "5.3.1",
    "options": "--filter=0x55",
@@ -263,7 +263,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__def",
-   "file": "samples/w32_exe.exe__5.3.1__def.xz",
+   "file": "w32_exe.exe__5.3.1__def.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "",
@@ -278,7 +278,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__exact",
-   "file": "samples/w32_exe.exe__5.3.1__exact.xz",
+   "file": "w32_exe.exe__5.3.1__exact.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "--exact",
@@ -293,7 +293,7 @@
   },
   {
    "name": "w32_exe.exe__4.2.4__lzma",
-   "file": "samples/w32_exe.exe__4.2.4__lzma.xz",
+   "file": "w32_exe.exe__4.2.4__lzma.xz",
    "original": "w32_exe.exe",
    "upx": "4.2.4",
    "options": "--lzma",
@@ -309,7 +309,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__f14",
-   "file": "samples/w32_exe.exe__5.3.1__f14.xz",
+   "file": "w32_exe.exe__5.3.1__f14.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "--filter=0x14",
@@ -324,7 +324,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__f46",
-   "file": "samples/w32_exe.exe__5.3.1__f46.xz",
+   "file": "w32_exe.exe__5.3.1__f46.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "--filter=0x46",
@@ -339,7 +339,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__icons1",
-   "file": "samples/w32_exe.exe__5.3.1__icons1.xz",
+   "file": "w32_exe.exe__5.3.1__icons1.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "--compress-icons=1",
@@ -354,7 +354,7 @@
   },
   {
    "name": "w32_dll.dll__5.3.1__def",
-   "file": "samples/w32_dll.dll__5.3.1__def.xz",
+   "file": "w32_dll.dll__5.3.1__def.xz",
    "original": "w32_dll.dll",
    "upx": "5.3.1",
    "options": "",
@@ -369,7 +369,7 @@
   },
   {
    "name": "w32_fwd.dll__5.3.1__def",
-   "file": "samples/w32_fwd.dll__5.3.1__def.xz",
+   "file": "w32_fwd.dll__5.3.1__def.xz",
    "original": "w32_fwd.dll",
    "upx": "5.3.1",
    "options": "",
@@ -384,7 +384,7 @@
   },
   {
    "name": "w32_fixed.exe__4.2.4__def",
-   "file": "samples/w32_fixed.exe__4.2.4__def.xz",
+   "file": "w32_fixed.exe__4.2.4__def.xz",
    "original": "w32_fixed.exe",
    "upx": "4.2.4",
    "options": "",
@@ -400,7 +400,7 @@
   },
   {
    "name": "w32_ovl.exe__5.3.1__def",
-   "file": "samples/w32_ovl.exe__5.3.1__def.xz",
+   "file": "w32_ovl.exe__5.3.1__def.xz",
    "original": "w32_ovl.exe",
    "upx": "5.3.1",
    "options": "",
@@ -415,7 +415,7 @@
   },
   {
    "name": "w64_exe.exe__5.3.1__def",
-   "file": "samples/w64_exe.exe__5.3.1__def.xz",
+   "file": "w64_exe.exe__5.3.1__def.xz",
    "original": "w64_exe.exe",
    "upx": "5.3.1",
    "options": "",
@@ -430,7 +430,7 @@
   },
   {
    "name": "w64_exe.exe__5.3.1__exact",
-   "file": "samples/w64_exe.exe__5.3.1__exact.xz",
+   "file": "w64_exe.exe__5.3.1__exact.xz",
    "original": "w64_exe.exe",
    "upx": "5.3.1",
    "options": "--exact",
@@ -445,7 +445,7 @@
   },
   {
    "name": "w64_dll.dll__4.2.4__nrv2d",
-   "file": "samples/w64_dll.dll__4.2.4__nrv2d.xz",
+   "file": "w64_dll.dll__4.2.4__nrv2d.xz",
    "original": "w64_dll.dll",
    "upx": "4.2.4",
    "options": "--nrv2d -1",
@@ -461,7 +461,7 @@
   },
   {
    "name": "w64_dll.dll__5.3.1__icons2",
-   "file": "samples/w64_dll.dll__5.3.1__icons2.xz",
+   "file": "w64_dll.dll__5.3.1__icons2.xz",
    "original": "w64_dll.dll",
    "upx": "5.3.1",
    "options": "--compress-icons=2",
@@ -476,7 +476,7 @@
   },
   {
    "name": "warm64_exe.exe__5.3.1__def",
-   "file": "samples/warm64_exe.exe__5.3.1__def.xz",
+   "file": "warm64_exe.exe__5.3.1__def.xz",
    "original": "warm64_exe.exe",
    "upx": "5.3.1",
    "options": "",
@@ -491,7 +491,7 @@
   },
   {
    "name": "w32_exe.exe__3.96__def",
-   "file": "samples/w32_exe.exe__3.96__def.xz",
+   "file": "w32_exe.exe__3.96__def.xz",
    "original": "w32_exe.exe",
    "upx": "3.96",
    "options": "",
@@ -510,7 +510,7 @@
   },
   {
    "name": "w64_exe.exe__3.96__lzma",
-   "file": "samples/w64_exe.exe__3.96__lzma.xz",
+   "file": "w64_exe.exe__3.96__lzma.xz",
    "original": "w64_exe.exe",
    "upx": "3.96",
    "options": "--lzma",
@@ -529,7 +529,7 @@
   },
   {
    "name": "w32_dll.dll__3.96__def",
-   "file": "samples/w32_dll.dll__3.96__def.xz",
+   "file": "w32_dll.dll__3.96__def.xz",
    "original": "w32_dll.dll",
    "upx": "3.96",
    "options": "",
@@ -546,7 +546,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__f11",
-   "file": "samples/w32_exe.exe__5.3.1__f11.xz",
+   "file": "w32_exe.exe__5.3.1__f11.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "--filter=0x11",
@@ -561,7 +561,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__f12",
-   "file": "samples/w32_exe.exe__5.3.1__f12.xz",
+   "file": "w32_exe.exe__5.3.1__f12.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "--filter=0x12",
@@ -576,7 +576,7 @@
   },
   {
    "name": "w32_exe.exe__5.3.1__f25",
-   "file": "samples/w32_exe.exe__5.3.1__f25.xz",
+   "file": "w32_exe.exe__5.3.1__f25.xz",
    "original": "w32_exe.exe",
    "upx": "5.3.1",
    "options": "--filter=0x25",
@@ -591,7 +591,7 @@
   },
   {
    "name": "w32_dll.dll__5.3.1__brute",
-   "file": "samples/w32_dll.dll__5.3.1__brute.xz",
+   "file": "w32_dll.dll__5.3.1__brute.xz",
    "original": "w32_dll.dll",
    "upx": "5.3.1",
    "options": "--brute",

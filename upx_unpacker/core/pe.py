@@ -62,6 +62,8 @@ NUM_DIRS = 16
 
 MAX_SECTIONS = 1024
 MAX_LFANEW = 0x10000000
+#: Bytes summed per step by :func:`pe_checksum` (rounded down to whole 16-bit words).
+_CHECKSUM_CHUNK = 1 << 22
 
 
 def align_up(value: int, alignment: int) -> int:
@@ -335,18 +337,25 @@ def pe_checksum(data: BytesLike, checksum_offset: int) -> int:
 
     The file is summed as little-endian 16-bit words with end-around carry,
     treating the four checksum bytes as zero, and the file length is added.
+    The words are summed in chunks, so no copy of the whole file is made.
     """
-    buf = bytearray(as_bytes(data))
+    buf = data if isinstance(data, (bytes, bytearray)) else as_bytes(data)
     length = len(buf)
+    even = length - (length & 1)
+    step = max(2, _CHECKSUM_CHUNK - (_CHECKSUM_CHUNK & 1))
+    total = 0
+    for lo in range(0, even, step):
+        words = array.array("H")
+        words.frombytes(buf[lo : min(even, lo + step)])
+        if sys.byteorder == "big":
+            words.byteswap()
+        total += sum(words)
+    if length & 1:
+        total += buf[length - 1]  # the last byte is the low half of a zero-padded word
     if 0 <= checksum_offset <= length - 4:
-        buf[checksum_offset : checksum_offset + 4] = b"\x00\x00\x00\x00"
-    if length % 2:
-        buf.append(0)
-    words = array.array("H")
-    words.frombytes(bytes(buf))
-    if sys.byteorder == "big":
-        words.byteswap()
-    total = sum(words)
+        # Treat the checksum field as zero: take its bytes out of the exact (unfolded) sum.
+        for pos in range(checksum_offset, checksum_offset + 4):
+            total -= buf[pos] << (8 * (pos & 1))
     while total >> 16:
         total = (total & 0xFFFF) + (total >> 16)
     return (total + length) & 0xFFFFFFFF

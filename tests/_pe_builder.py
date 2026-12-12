@@ -183,8 +183,10 @@ def _parse(original: bytes):
     is64 = magic == 0x20B
     size_of_code, entry, boc = struct.unpack_from("<I", original, opt + 4)[0], *struct.unpack_from("<II", original, opt + 16)
     size_of_image = struct.unpack_from("<I", original, opt + 56)[0]
+    image_base = struct.unpack_from("<Q", original, opt + 24)[0] if is64 else struct.unpack_from("<I", original, opt + 28)[0]
     dirs = opt + (112 if is64 else 96)
     imp_rva, imp_size = struct.unpack_from("<II", original, dirs + 8)
+    reloc = struct.unpack_from("<II", original, dirs + 40)
     sections = []
     for index in range(nsec):
         base = opt + opt_size + 40 * index
@@ -194,7 +196,7 @@ def _parse(original: bytes):
     return {
         "lfanew": lfanew, "machine": machine, "is64": is64, "size_of_code": size_of_code, "entry": entry,
         "boc": boc, "size_of_image": size_of_image, "imp": (imp_rva, imp_size), "sections": sections,
-        "opt": opt, "opt_size": opt_size,
+        "opt": opt, "opt_size": opt_size, "image_base": image_base, "reloc": reloc,
     }
 
 
@@ -236,6 +238,37 @@ def original_imports(original: bytes) -> List[ImportEntry]:
         out.append(ImportEntry(_cstr(original, _rva_off(info, name_rva)), names, ft))
         pos += 20
     return out
+
+
+def reloc_table(fixups: Sequence[int], is64: bool) -> bytes:
+    """IMAGE_BASE_RELOCATION blocks for the fixup RVAs (one block per page, sorted, padded to 4 bytes)."""
+    kind = 10 if is64 else 3
+    pages: Dict[int, List[int]] = {}
+    for rva in sorted(set(fixups)):
+        pages.setdefault(rva & ~0xFFF, []).append((kind << 12) | (rva & 0xFFF))
+    out = bytearray()
+    for page, entries in sorted(pages.items()):
+        if len(entries) % 2:
+            entries.append(0)
+        out += struct.pack("<II", page, 8 + 2 * len(entries)) + struct.pack(f"<{len(entries)}H", *entries)
+    return bytes(out)
+
+
+def encode_reloc_stream(positions: Sequence[int]) -> bytes:
+    """The delta-coded fixup list of the payload (see ``pe_unpack.decode_relocs`` for the codes)."""
+    out = bytearray()
+    previous = -4
+    for pos in positions:
+        delta = pos - previous
+        previous = pos
+        assert delta >= 4, "fixups must not overlap"
+        if delta < 0xF0:
+            out.append(delta)
+        elif delta < 0x100000:
+            out += bytes((0xF0 | delta >> 16,)) + (delta & 0xFFFF).to_bytes(2, "little")
+        else:
+            out += b"\xf0\x00\x00" + delta.to_bytes(4, "little")
+    return bytes(out) + b"\x00"
 
 
 def compress_method(data: bytes, method: int) -> bytes:
@@ -283,7 +316,21 @@ def pack_pe(
     overlay: bytes = b"",
     adler_of_filtered: bool = False,
     payload_hook=None,
+    relocs: Sequence[int] = (),
+    exact: bool = False,
 ) -> PackedPE:
+    """Pack *original*; *relocs* lists the RVAs of the original's HIGHLOW (DIR64) fixups.
+
+    With *relocs*, the pointers are stored byte-swapped minus ``ImageBase +
+    rvamin``, the fixup positions go into the payload as a delta stream and
+    the original ``.reloc`` table is zeroed in the image, so the unpacker has
+    to rebuild it.  *exact* writes the ``--exact`` layout (header version 14):
+    the import tables stay in the image as they are, the bytes between the
+    section table and the first section are stored as gap data and the DOS
+    header of the original is kept, so the unpacked file is the original.
+    """
+    if exact:
+        version = 14
     info = _parse(original)
     sections = info["sections"]
     rvamin = sections[0][2]
@@ -292,6 +339,15 @@ def pack_pe(
     for name, vsize, va, rsize, rptr, chars, base in sections:
         chunk = original[rptr : rptr + rsize]
         image[va - rvamin : va - rvamin + len(chunk)] = chunk
+    positions = sorted(rva - rvamin for rva in set(relocs))
+    if positions:
+        width = 8 if info["is64"] else 4
+        bias = info["image_base"] + rvamin
+        for pos in positions:
+            value = int.from_bytes(image[pos : pos + width], "little")
+            image[pos : pos + width] = ((value - bias) & ((1 << (8 * width)) - 1)).to_bytes(width, "big")
+        reloc_rva, reloc_size = info["reloc"]
+        image[reloc_rva - rvamin : reloc_rva - rvamin + reloc_size] = bytes(reloc_size)
     unfiltered = bytes(image)
     cto8 = 0
     if filter_id:
@@ -319,14 +375,24 @@ def pack_pe(
             dll_refs[entry.dll] = cursor
             cursor += len(entry.dll) + 1
     stored = [ImportEntry(e.dll, list(e.names), e.iat_rva - rvamin) for e in imports]
-    if imports:
+    if imports and not exact:
         obuf += build_upx_imports(stored, dll_refs=dll_refs)
+    crelocs = len(obuf)
+    if positions:
+        obuf += encode_reloc_stream(positions)
     skip = len(obuf)
     hdr_size = 264 if is64 else 248
     obuf += original[info["lfanew"] : info["lfanew"] + hdr_size]
     obuf += original[info["opt"] + info["opt_size"] : info["opt"] + info["opt_size"] + 40 * len(sections)]
-    if info["imp"][0]:
+    if info["imp"][0] and not exact:
         obuf += struct.pack("<II", idata_off, 0)
+    if positions:
+        obuf += struct.pack("<IB", crelocs, 0)
+    if exact:
+        table_end = info["opt"] + info["opt_size"] + 40 * len(sections)
+        first_raw = min(rptr for _, _, _, rsize, rptr, _, _ in sections if rsize)
+        gaps = original[table_end:first_raw]
+        obuf += gaps + struct.pack("<II", 0, len(gaps))  # flags: imports and relocations not touched
     obuf += struct.pack("<I", skip)
     if payload_hook is not None:
         payload_hook(obuf, {"skip": skip, "hdr_size": hdr_size, "rvamin": rvamin, "nsec": len(sections)})
@@ -365,6 +431,8 @@ def pack_pe(
     header_size = 0x400
     out = bytearray(header_size)
     out[0:2] = b"MZ"
+    if exact:
+        out[0:lfanew] = original[: info["lfanew"]].ljust(lfanew, b"\x00")[:lfanew]
     struct.pack_into("<I", out, 0x3C, lfanew)
     out[lfanew : lfanew + 4] = b"PE\x00\x00"
     struct.pack_into("<HHIIIHH", out, lfanew + 4, info["machine"], 3, 0x5F000000, 0, 0, opt_size, 0x0102 if not is64 else 0x0022)

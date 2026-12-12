@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import random
 import struct
 
 import pytest
@@ -131,6 +132,32 @@ def test_checksum_small_known_answer():
     assert P.pe_checksum(b"\xff\xff\x02\x00", 100) == 0x0002 + 4
     # The checksum field itself is ignored.
     assert P.pe_checksum(b"\xff\xff\xff\xff", 0) == 4
+
+
+def _one_shot_checksum(data: bytes, checksum_offset: int) -> int:
+    """The checksum computed over one zero-padded copy of the whole file (the formula itself)."""
+    buf = bytearray(data)
+    if 0 <= checksum_offset <= len(buf) - 4:
+        buf[checksum_offset : checksum_offset + 4] = bytes(4)
+    if len(buf) % 2:
+        buf.append(0)
+    total = sum(struct.unpack(f"<{len(buf) // 2}H", bytes(buf)))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (total + len(data)) & 0xFFFFFFFF
+
+
+@pytest.mark.parametrize("chunk", [2, 6, 7, 1 << 22])
+def test_checksum_in_chunks_equals_the_one_shot_formula(monkeypatch, chunk):
+    monkeypatch.setattr(P, "_CHECKSUM_CHUNK", chunk)
+    rng = random.Random(chunk)
+    for _ in range(200):
+        size = rng.randrange(0, 160)
+        data = bytes(rng.randrange(256) for _ in range(size))
+        for offset in (-1, 0, 1, size - 5, size - 4, size - 3, rng.randrange(max(1, size)), size + 2):
+            expected = _one_shot_checksum(data, offset)
+            assert P.pe_checksum(data, offset) == expected, (size, offset)
+            assert P.pe_checksum(bytearray(data), offset) == P.pe_checksum(memoryview(data), offset) == expected
 
 
 def test_align_up():

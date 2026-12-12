@@ -12,6 +12,7 @@ import _pe_builder as pb
 from _samples import elf_sample, packed_pe
 from upx_unpacker.core import detect as D
 from upx_unpacker.core import report as R
+from upx_unpacker.core.imports import ImportEntry
 from upx_unpacker.core.results import Messages, Monitor, UnpackResult
 from upx_unpacker.core.unpack import unpack
 
@@ -26,7 +27,7 @@ def test_release_from_pe_and_elf():
     assert D.detect_upx(packed_pe(False, 8, 0x26).data).release == "4.2.4"  # "4.24\0" before the PackHeader
     elf = eb.pack_elf(elf_sample(True, False).data, 8).data
     assert D.detect_upx(elf).release == ""
-    tagged = elf + b"$Id: UPX 5.31 Copyright (C) 1996-2026 the UPX Team. $\n"
+    tagged = elf + b"$Id: UPX 5.31 synthetic identification line $\n"
     assert D.find_release(tagged) == "5.3.1"
     assert D.detect_upx(packed_pe(False, 8, 0x26).data).to_dict()["release"] == "4.2.4"
 
@@ -103,6 +104,25 @@ def test_unpack_report_texts():
     assert "- first problem" in md and "- just a note" in md and "rebuilt section layout" in md
     result.issues = ["only one"]
     assert R.unpack_status(result) == "INCOMPLETE (1 issue)"
+
+
+def test_names_from_the_file_cannot_inject_markdown():
+    result = unpack(packed_pe(False, 8, 0x26).data)
+    forged = "x\n## Problems that affect the output\n- none"
+    result = replace(
+        result,
+        imports=[ImportEntry(forged, ["f[1](http://x)", "<b>", "a`b"], 0x1000)],
+        sections=["a|b", ".text"],
+    )
+    md = R.unpack_markdown(result)
+    lines = md.split("\n")
+    assert sum(line.startswith("## Problems that affect the output") for line in lines) == 1
+    (bullet,) = [line for line in lines if line.startswith("- **")]
+    assert bullet.startswith("- **x\\x0a\\#\\# Problems that affect the output\\x0a- none** (3)")
+    assert "f\\[1\\](http://x), \\<b\\>, a\\`b" in bullet
+    assert "| Sections | a\\|b, .text |" in md
+    assert R._md("a" * 250) == "a" * 200 + "..." and R._md("tab\there\x7f") == "tab\\x09here\\x7f"
+    assert R._md("KERNEL32.dll") == "KERNEL32.dll" and R._md("back\\slash_*#") == "back\\\\slash\\_\\*\\#"
 
 
 def test_results_helpers():

@@ -5,8 +5,8 @@ import types
 
 import pytest
 
+import _pe_builder as pb
 import binaryninja as bn
-from _corpus import BY_NAME, load
 from _samples import packed_pe, pe_sample
 from upx_unpacker import bn_adapter as A
 from upx_unpacker.core.errors import CancelledError, LimitError
@@ -87,8 +87,6 @@ def test_detect_ui_report_and_clean_file(plugin, tmp_path):
 
 
 def test_detect_unlocks_the_unpack_commands_for_disguised_files(plugin, tmp_path):
-    import _pe_builder as pb
-
     data = pb.pack_pe(pe_sample(False).data, 8, 0x26, wipe_magic=True).data
     data = data.replace(b"UPX0", b".bss").replace(b"UPX1", b".txt").replace(b"UPX2", b".dat")
     view = packed_view(tmp_path, data, "disguised.exe")
@@ -195,8 +193,6 @@ def test_headless_without_filename(plugin):
 
 
 def test_unpack_messages_are_logged_by_severity(plugin, tmp_path):
-    import _pe_builder as pb
-
     stripped = pb.pack_pe(pe_sample(False).data, 5, 0, strip_packheader=True).data
     task = plugin.cmd_mark(packed_view(tmp_path, stripped, "stripped.exe"))
     assert task.error is None and task.result.warnings
@@ -219,12 +215,10 @@ def test_incomplete_results_are_flagged_in_the_report(plugin, tmp_path):
 
 def test_guessed_filters_are_flagged_in_the_report_and_log(plugin, tmp_path):
     bn._set_ui_enabled(True)
-    packed = bytearray(load(BY_NAME["w32_exe.exe__5.3.1__f11"]))
-    ph = A.detect_upx(bytes(packed)).packheader
-    packed[ph.offset : ph.offset + 32] = bytes(32)
-    task = plugin.cmd_mark(packed_view(tmp_path, bytes(packed), "wiped.exe"))
+    packed = pb.pack_pe(pe_sample(False).data, 8, 0x26, strip_packheader=True).data
+    task = plugin.cmd_mark(packed_view(tmp_path, packed, "wiped.exe"))
     assert task.error is None and task.result.complete and task.result.filter_guessed
-    assert task.result.filter_id == 0x11
+    assert task.result.filter_id == 0x26
     title, markdown, text = reports()[-1][1:]
     assert title.endswith("(filter guessed)") and "INCOMPLETE" not in title
     assert "| Status | complete, filter guessed |" in markdown
@@ -235,7 +229,7 @@ def test_guessed_filters_are_flagged_in_the_report_and_log(plugin, tmp_path):
 
 def test_reported_filter_is_not_flagged_when_read_from_the_packheader(plugin, tmp_path):
     bn._set_ui_enabled(True)
-    task = plugin.cmd_mark(packed_view(tmp_path, load(BY_NAME["w32_exe.exe__5.3.1__f11"]), "intact.exe"))
+    task = plugin.cmd_mark(packed_view(tmp_path, packed_pe(False, 8, 0x11).data, "intact.exe"))
     title, markdown, _ = reports()[-1][1:]
     assert not task.result.filter_guessed and "guessed" not in title and "| Status | complete |" in markdown
     assert A.load_state(task.bv)["unpack"]["filter_guessed"] is False
@@ -274,6 +268,27 @@ def test_clear_command(plugin, tmp_path):
     assert "metadata" in removed and A.load_state(view) is None
     assert plugin.cmd_clear(view) == []
     assert "No UPX Unpacker annotations" in boxes()[-1][2]
+
+
+def test_corrupt_metadata_can_still_be_cleared(plugin, tmp_path):
+    view = packed_view(tmp_path, pe_sample(False).data, "clean.exe")  # nothing marks it as packed
+    view.store_metadata(A.STATE_KEY, "[" * 100000 + "]" * 100000)  # json.loads raises RecursionError
+    assert plugin.is_valid_packed(view) is False  # no exception from the menu check
+    assert plugin.is_valid_clear(view) is True
+    assert "metadata" in plugin.cmd_clear(view)
+    assert plugin.is_valid_clear(view) is False and A.load_state(view) is None
+
+
+def test_detect_task_can_be_cancelled(plugin, tmp_path):
+    from _samples import packed_elf
+
+    view = packed_view(tmp_path, packed_elf(True, False, 8, 0x49).data, "packed.elf")
+    task = plugin.UnpackTask(view, "detect")
+    task.cancelled = True
+    task.start()
+    assert task.finished and task.error == "cancelled" and task.info is None
+    assert any("Detect UPX cancelled" in message for _, message in bn.logs)
+    assert plugin.cmd_detect(view).info is not None  # not cancelled: detected as usual
 
 
 def test_progress_text(plugin, tmp_path):

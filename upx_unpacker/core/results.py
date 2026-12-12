@@ -81,7 +81,7 @@ class UnpackResult:
     notes: List[str] = field(default_factory=list)
     #: Parts of the original that were rebuilt (for the report), e.g. "base relocations".
     restored: List[str] = field(default_factory=list)
-    #: True when the output was laid out exactly like the reference unpacker's.
+    #: True when the output has the same file layout as the output of ``upx -d``.
     reference_layout: bool = False
     #: True when :attr:`filter_id` was inferred from the code because no
     #: PackHeader recorded it; the branch targets are then only as right as the guess.

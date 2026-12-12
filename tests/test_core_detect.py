@@ -158,6 +158,17 @@ def test_find_trailer_packheader():
     assert D.find_trailer_packheader(elf_sample(True, False).data) is None
 
 
+@pytest.mark.parametrize("padding", [0, 7, 8, 9, 100])
+def test_trailer_padding_is_stripped_window_by_window(monkeypatch, padding):
+    packed = packed_elf(True, False, 8, 0).data + bytes(padding)
+    expected = D.find_trailer_packheader(packed)
+    assert expected is not None and expected[1] == packed_elf(True, False, 8, 0).p_info_offset
+    monkeypatch.setattr(D, "_STRIP_WINDOW", 8)
+    assert D.find_trailer_packheader(packed) == expected
+    for size in (0, 1, 8, 9, 100):
+        assert D.find_trailer_packheader(bytes(size)) is None
+
+
 def test_elf_trailer_without_chain_is_reported():
     packed = bytearray(packed_elf(True, False, 8, 0).data)
     p_off = D.find_trailer_packheader(bytes(packed))[1]
