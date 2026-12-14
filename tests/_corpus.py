@@ -1,8 +1,8 @@
 """Access to the opt-in real-UPX corpus described by ``tests/corpus/manifest.json``.
 
-The packed samples are not part of this repository: they contain UPX's own
-loader code (GPL-2.0-or-later with the UPX exception) and C runtime startup
-code.  Set ``UPX_UNPACKER_CORPUS`` to a directory that holds them (one
+The packed samples are not part of the current tree (release 1.0.0 included
+them; they were removed in 1.0.1): they contain UPX's own loader code
+(GPL-2.0-or-later with the UPX exception) and C runtime startup code.  Set ``UPX_UNPACKER_CORPUS`` to a directory that holds them (one
 xz-compressed ``<name>.xz`` file per manifest entry) to run the checks in
 ``test_corpus.py``; see ``corpus/PROVENANCE.md``.
 

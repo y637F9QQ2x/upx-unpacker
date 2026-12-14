@@ -1,9 +1,9 @@
 """NRV2B / NRV2D / NRV2E decompressors (UPX ``b_method`` values 2-10).
 
-A Python implementation, written for this plugin, of the decoding side of
-these bit-stream formats, which come from Markus F.X.J. Oberhumer's UCL
-library.  No UCL or UPX code is used; the stream model, learned from the UCL
-source code, is described below.
+A Python adaptation of the decoding side of these bit-stream formats, which
+come from Markus F.X.J. Oberhumer's UCL library (GPL-2.0-or-later).  The
+decoder follows the UCL decompressors closely; the stream model is described
+below.
 
 Stream model
 ------------

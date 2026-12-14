@@ -77,7 +77,8 @@ def test_descriptions(manifest):
     # Shown by the Extension Manager instead of the README (whose relative links would break there).
     assert "## Features" in long and "## Usage" in long and 100 <= len(long) < 4000
     assert "Plugins > UPX Unpacker" in long and "Settings > UPX Unpacker" in long
-    assert "No UPX code is used" in long and "not affiliated with or endorsed by" in long
+    assert "builds on and adapts" in long and "UCL" in long and "GPL-2.0-or-later" in long
+    assert "No UPX code is used" not in long and "not affiliated with or endorsed by" in long
     assert "Windows CE (arm/pe)" in long
 
 
@@ -85,7 +86,7 @@ def test_version(manifest):
     from upx_unpacker import __version__
 
     version = manifest["version"]
-    assert version == "1.0.3" == __version__
+    assert version == "1.0.4" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
@@ -99,10 +100,18 @@ def test_author_and_minimum_version(manifest):
 
 def test_license_matches_file(manifest):
     text = _read("LICENSE")
-    assert manifest["license"] == {"name": "MIT", "text": text}
-    assert text.startswith("MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted")
-    assert 'THE SOFTWARE IS PROVIDED "AS IS"' in text
-    assert text.rstrip().endswith("SOFTWARE.")
+    assert manifest["license"] == {"name": "GPL-2.0-or-later", "text": text}
+    assert text.startswith("Copyright (c) 2026 Kazuma Matsumoto\n\nThis program is free software;")
+    notice = " ".join(text[: text.index("GNU GENERAL PUBLIC LICENSE")].split())
+    assert notice.endswith(
+        "under the terms of the GNU General Public License as published by the Free Software Foundation; "
+        "either version 2 of the License, or (at your option) any later version."
+    )
+    assert "GNU GENERAL PUBLIC LICENSE\n                       Version 2, June 1991\n" in text
+    assert "TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION" in text
+    assert "NO WARRANTY" in text and "END OF TERMS AND CONDITIONS" in text
+    assert text.rstrip().endswith("Public License instead of this License.")
+    assert "\r" not in text and text.isascii()
 
 
 def test_root_files_exist():
@@ -122,7 +131,7 @@ def _repository_files():
 
 
 def test_no_binary_fixtures_are_shipped():
-    """The real-UPX corpus contains UPX's GPL loader code: it is opt-in and never part of the repository."""
+    """The real-UPX corpus contains UPX's GPL loader code: it is opt-in and not part of the current tree."""
     assert not os.path.exists(os.path.join(ROOT, "tests", "corpus", "samples"))
     for path in _repository_files():
         rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
@@ -219,9 +228,14 @@ def test_readme_credits_the_prior_art():
     prior_art = readme[readme.index("## Prior art") : readme.index("## Development")]
     for credit in ("github.com/upx/upx", "Oberhumer", "Molnar", "Reiser", "GPL-2.0-or-later", "UCL",
                    "LZMA SDK", "Igor Pavlov", "github.com/Vector35/unpacme", "github.com/unipacker/unipacker",
-                   "No code from these projects is used; this implementation follows the public",
+                   "builds on and adapts the UPX and UCL source code",
+                   "UPX Unpacker is licensed under the same GPL-2.0-or-later",
+                   "No code from the other projects listed above is used; the rest of the implementation "
+                   "follows the public",
                    "not affiliated with or endorsed by"):
         assert credit in " ".join(prior_art.split()), credit
+    for stale in ("contains no UPX source code", "its own Python code", "No code from these projects is used"):
+        assert stale not in " ".join(prior_art.split()), stale
 
 
 def test_readme_makes_no_superiority_claims():
@@ -233,15 +247,19 @@ def test_readme_makes_no_superiority_claims():
 
 def test_readme_license_section_and_ending():
     readme = _read("README.md")
-    assert readme.endswith("\n\nMIT, see [LICENSE](LICENSE).\n")
-    assert "Kazuma Matsumoto" not in readme
-    license_section = readme[readme.index("## License") :]
-    assert "bundles no third-party code or data" in license_section and "tests/corpus/PROVENANCE.md" in license_section
+    assert readme.endswith("\n\nGPL-2.0-or-later, see [LICENSE](LICENSE).\n")
+    assert "Kazuma Matsumoto" not in readme and "MIT, see" not in readme
+    license_section = " ".join(readme[readme.index("## License") :].split())
+    assert "adapted from UPX and UCL" in license_section and "bundles no third-party data" in license_section
+    assert "Release 1.0.0 shipped the 42 real-UPX test files" in license_section
+    assert "tests/corpus/PROVENANCE.md" in license_section
 
 
 def test_corpus_provenance_is_clean():
     text = _read(os.path.join("tests", "corpus", "PROVENANCE.md"))
     assert "not distributed" in text and "GPL-2.0-or-later" in text and "UPX_UNPACKER_CORPUS" in text
+    assert "release 1.0.0 included them" in text and "MIT" not in text
     manifest = json.loads(_read(os.path.join("tests", "corpus", "manifest.json")))
     assert len(manifest["samples"]) == 42 and "not distributed" in manifest["about"]
+    assert "release 1.0.0 included them" in manifest["about"]
     assert all("/" not in entry["file"] and entry["file"].endswith(".xz") for entry in manifest["samples"])

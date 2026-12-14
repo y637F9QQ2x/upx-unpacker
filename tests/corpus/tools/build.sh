@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build the opt-in real-UPX corpus described by tests/corpus/manifest.json (documentation of its
-# provenance; the packed files are not distributed with the repository, see ../PROVENANCE.md).
+# provenance; since 1.0.1 the packed files are not distributed with the repository, although
+# release 1.0.0 included them, see ../PROVENANCE.md).
 #
 # Requirements (Ubuntu): gcc with -m32 multilib, aarch64-linux-gnu-gcc, powerpc64-linux-gnu-gcc,
 # clang + lld (llvm-windres, llvm-dlltool) and the official UPX release binaries

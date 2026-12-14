@@ -4,9 +4,10 @@ Every sample was packed by an official UPX release (3.96, 4.2.4, 5.3.1) and
 the expected hash is that of ``upx -d`` from the same release (see
 ``corpus/manifest.json`` and ``corpus/tools/build.sh``), so these checks do
 not depend on the implementation under test.  The packed files are not part
-of this repository (they contain UPX's GPL loader code, see
-``corpus/PROVENANCE.md``); without the variable every test here is skipped
-and the synthetic fixtures of the other modules carry the coverage.
+of the current tree (release 1.0.0 included them; they contain UPX's GPL
+loader code, see ``corpus/PROVENANCE.md``); without the variable every test
+here is skipped and the synthetic fixtures of the other modules carry the
+coverage.
 """
 
 from __future__ import annotations
