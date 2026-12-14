@@ -22,9 +22,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .errors import LimitError, ParseError
+from .errors import CancelledError, LimitError, ParseError
 from .imports import ImportEntry, ordinal_of
 from .pe import (
     DIR_BASERELOC,
@@ -251,6 +251,7 @@ def rebuild_pe(
     original_header: Optional[BytesLike] = None,
     overlay: BytesLike = b"",
     import_section_name: str = ".idata",
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> bytes:
     """Build a PE file.
 
@@ -258,7 +259,9 @@ def rebuild_pe(
     ``PE\\0\\0`` + file header + optional header blob) is given, the header
     fields.  *unpacked_sections* are :class:`SectionSpec` objects or plain
     bytes (laid out consecutively from the first section RVA of the packed
-    file).  *oep* is the entry-point RVA.
+    file).  *oep* is the entry-point RVA.  *should_cancel* is polled while
+    the in-place import address tables are written; returning True raises
+    :class:`~.errors.CancelledError`.
     """
     packed_buf = as_bytes(packed_data)
     packed = parse_pe(packed_buf)
@@ -293,13 +296,21 @@ def rebuild_pe(
         idata, import_dir, iat_dir, patches = build_import_section(imports, idata_rva, is64, specs)
         name = import_section_name.encode("latin-1")[:8].decode("latin-1")
         specs.append(SectionSpec(name, idata_rva, idata, len(idata), IDATA_CHARACTERISTICS))
-    for rva, blob_patch in patches:
+    # Every section that holds in-place IATs is copied once, patched, and converted back once
+    # (one copy per patch would cost the section size per DLL, up to 4096 times).
+    patched: Dict[int, Tuple[SectionSpec, bytearray]] = {}
+    for index, (rva, blob_patch) in enumerate(patches):
+        if should_cancel is not None and not index & 0xFF and should_cancel():
+            raise CancelledError("unpacking cancelled")
         owner = _find_backing(specs, rva, len(blob_patch))
         if owner is None:  # pragma: no cover - guaranteed by build_import_section
             raise ParseError("import address table lies outside the section data")
+        entry = patched.get(id(owner))
+        if entry is None:
+            entry = patched[id(owner)] = (owner, bytearray(owner.data))
         start = rva - owner.virtual_address
-        data = bytearray(owner.data)
-        data[start : start + len(blob_patch)] = blob_patch
+        entry[1][start : start + len(blob_patch)] = blob_patch
+    for owner, data in patched.values():
         owner.data = bytes(data)
 
     size_of_image = align_up(max(s.virtual_address + s.virtual_size for s in specs) if specs else sa, sa)

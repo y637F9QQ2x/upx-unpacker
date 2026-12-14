@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import random
 import struct
+import time
+import tracemalloc
 import zlib
 
 import pytest
@@ -16,9 +18,10 @@ import pytest
 import _elf_builder as eb
 import _nrv_ref as ref
 import _pe_builder as pb
-from _samples import code_bytes
+from _samples import code_bytes, pe_sample
 from upx_unpacker.core import codecs, detect, elf, elf_rebuild, filters, imports, lzma_py, nrv, pe, pe_rebuild, pe_unpack, unpack
 from upx_unpacker.core.errors import ParseError
+from upx_unpacker.core.results import Messages, Monitor
 
 ITERATIONS = 2000
 INTERESTING = (0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x10000, 0x1000000)
@@ -173,6 +176,171 @@ def test_fuzz_unpack_pe(small_pe_pair):
             successes += 1
             assert isinstance(result.data, bytes) and result.container == "pe"
     assert successes
+
+
+def _stored_table_mutation(rng):
+    """A pack_pe payload hook: up to 1024 stored section headers with damaged addresses and sizes.
+
+    The table repeats the original headers (so most sections overlap), often with every
+    SizeOfRawData inflated to the whole image, then VirtualAddress, VirtualSize and
+    SizeOfRawData fields get bit flips, extreme and inflated values; half of the tables come
+    with a stored FileAlignment of 0, which forces the generic layout.
+    """
+    count = rng.choice((1, 2, 3, 4, 6, 8, 16, 64)) if rng.random() < 0.9 else rng.choice((255, 1024, rng.randint(65, 1024)))
+    whole_image = rng.random() < 0.5
+    file_alignment_zero = rng.random() < 0.5
+    edits = rng.randint(0, 8)
+
+    def hook(obuf, meta):
+        skip, nsec = meta["skip"], meta["nsec"]
+        table = skip + meta["hdr_size"]
+        old = bytes(obuf[table : table + 40 * nsec])
+        entries = bytearray()
+        for index in range(count):
+            entries += old[40 * (index % nsec) : 40 * (index % nsec) + 40]
+            if whole_image:
+                struct.pack_into("<I", entries, 40 * index + 16, skip)
+        for _ in range(edits):
+            at = 40 * rng.randrange(count) + rng.choice((8, 12, 16))  # VirtualSize, VirtualAddress, SizeOfRawData
+            value = struct.unpack_from("<I", entries, at)[0]
+            op = rng.randrange(5)
+            if op == 0:
+                value ^= 1 << rng.randrange(32)
+            elif op == 1:
+                value = rng.choice(INTERESTING)
+            elif op == 2:
+                value = skip
+            elif op == 3:
+                value += rng.choice((-0x1000, -0x10, 0x10, 0x1000, 0x10000))
+            else:
+                value *= rng.choice((2, 16, 4096))
+            struct.pack_into("<I", entries, at, value & 0xFFFFFFFF)
+        obuf[table : table + len(old)] = entries
+        struct.pack_into("<H", obuf, skip + 6, count)
+        if file_alignment_zero:
+            struct.pack_into("<I", obuf, skip + 24 + 36, 0)
+
+    hook.count = count
+    return hook
+
+
+def test_fuzz_stored_section_table():
+    """Stored section tables of up to 1024 sections through unpack().
+
+    Only ParseError subclasses escape, and the memory traced while unpacking stays within a
+    fixed multiple of the payload, plus room for the reference layout, which may zero-fill
+    raw data up to the output limit.  One copy of the image per overlapping section exceeded
+    it (12 MiB here).  Tracing is slow, so it covers every table of more than 64 sections and
+    every 8th smaller one.
+    """
+    rng = random.Random(42)
+    original = pe_sample(False).data
+    results = traced = 0
+    for index in range(ITERATIONS):
+        hook = _stored_table_mutation(rng)
+        packed = pb.pack_pe(original, 15, 0, payload_hook=hook)
+        info = detect.detect_upx(packed.data)
+        trace = hook.count > 64 or not index % 8
+        if trace:
+            tracemalloc.start()
+        try:
+            result = safe(unpack.unpack, packed.data, SMALL, info=info)
+            peak = tracemalloc.get_traced_memory()[1] if trace else 0
+        finally:
+            if trace:
+                tracemalloc.stop()
+        traced += trace
+        assert peak <= 2 * SMALL.max_output + 16 * len(packed.payload), (index, hook.count, peak)
+        if result is not None:
+            results += 1
+            assert isinstance(result.data, bytes) and result.container == "pe"
+    assert results and traced >= ITERATIONS // 8
+
+
+_RES_RVAMIN = 0x100000
+
+
+def _resource_blob():
+    """A packed resource directory: a named and an ID type, two names (one shared), three leaves.
+
+    Returns the blob, the offsets of its directories and the offsets of its names.  Every
+    data entry points at data inside the blob, preceded by the RVA the data goes back to.
+    """
+    blob = bytearray(struct.pack("<IIHHHH", 0, 0, 0, 0, 1, 1) + bytes(16))
+    dirs = [0]
+    for named, ids in ((1, 0), (0, 2), (0, 1), (1, 0), (0, 1)):
+        dirs.append(len(blob))
+        blob += struct.pack("<IIHHHH", 0, 0, 0, 0, named, ids) + bytes(8 * (named + ids))
+    leaves = []
+    for _ in range(3):
+        leaves.append(len(blob))
+        blob += bytes(16)
+    names = []
+    for text in ("ICON", "AB"):
+        names.append(len(blob))
+        blob += struct.pack("<H", len(text)) + text.encode("utf-16-le")
+    for k, leaf in enumerate(leaves):
+        blob += struct.pack("<I", _RES_RVAMIN + 0x100 * k)
+        struct.pack_into("<IIII", blob, leaf, 0x1000 + len(blob), 6 + k, 0, 0)  # build_pe puts the section at 0x1000
+        blob += bytes((0x41 + k,)) * pe.align_up(6 + k, 4)
+    root, named_type, id_type, lang0, named_lang, lang2 = dirs
+    struct.pack_into("<II", blob, root + 16, names[0] | 0x80000000, named_type | 0x80000000)
+    struct.pack_into("<II", blob, root + 24, pe_unpack.RT_GROUP_ICON, id_type | 0x80000000)
+    struct.pack_into("<II", blob, named_type + 16, names[0] | 0x80000000, lang0 | 0x80000000)  # shares the type name
+    struct.pack_into("<IIII", blob, id_type + 16, 1, named_lang | 0x80000000, 2, lang2 | 0x80000000)
+    struct.pack_into("<II", blob, lang0 + 16, 0x409, leaves[0])
+    struct.pack_into("<II", blob, named_lang + 16, names[1] | 0x80000000, leaves[1])
+    struct.pack_into("<II", blob, lang2 + 16, 0x407, leaves[2])
+    return bytes(blob), dirs, names
+
+
+def _mutate_resources(rng, blob, dirs, names):
+    """Generic mutations, or targeted ones: entry counts, name lengths and redirected offsets."""
+    if rng.random() < 0.4:
+        return mutate(rng, blob)
+    buf = bytearray(blob)
+    for _ in range(rng.randint(1, 4)):
+        kind = rng.randrange(3)
+        if kind == 0:  # NumberOfNamedEntries or NumberOfIdEntries
+            value = rng.choice((0, 1, 2, 0x100, 0x7FFF, 0xFFFF, rng.randrange(1 << 16)))
+            struct.pack_into("<H", buf, rng.choice(dirs) + rng.choice((12, 14)), value)
+        elif kind == 1:  # name length
+            struct.pack_into("<H", buf, rng.choice(names), rng.choice((0, 1, 0x7FFF, 0xFFFF, rng.randrange(1 << 16))))
+        else:  # a name or child offset pointing somewhere else, with or without the high bit
+            entry = rng.choice(dirs) + 16 + 8 * rng.randrange(2) + rng.choice((0, 4))
+            target = rng.choice((rng.randrange(len(buf) + 64), 0, 16, rng.choice(dirs), rng.choice(names), 0x7FFFFFFF))
+            struct.pack_into("<I", buf, entry, target | rng.choice((0, 0x80000000)))
+    return bytes(buf)
+
+
+def test_fuzz_resource_tree(small_pe_pair):
+    rng = random.Random(42)
+    _, packed = small_pe_pair
+    skip = pe_unpack.payload_header_offset(packed.payload)
+    header_blob = packed.payload[skip : skip + pe.NT_HEADERS_SIZE_PE32]
+    unpacker = pe_unpack._PEUnpacker(packed.data, detect.detect_upx(packed.data), SMALL, Monitor())
+    seed, dirs, names = _resource_blob()
+    built = restored = 0
+    slowest = 0.0
+    for index in range(ITERATIONS):
+        blob = (_mutate_resources(rng, seed, dirs, names) if index else seed) or b"\x00"
+        start = time.process_time()
+        img = pe.parse_pe(pb.build_pe([(".rsrc", blob, pb.DATA)], 0, extra_dirs={pe.DIR_RESOURCE: (0x1000, len(blob))}).data)
+        limit = rng.choice((len(blob), img.sections[0].raw_size, rng.randrange(len(blob) + 1)))
+        tree = safe(pe_unpack._ResourceTree, img, 0x1000, limit)
+        if tree is not None:
+            assert len(tree.build()) == tree.dirsize
+            built += 1
+        unpacker.pe, unpacker.msgs, unpacker.restored = img, Messages(), []
+        header = pe_unpack._Header(header_blob)
+        header.set_directory(pe.DIR_RESOURCE, _RES_RVAMIN + 0x2000, 0x100)
+        image = pe_unpack._Image(bytearray(0x4000), _RES_RVAMIN)
+        extra = struct.pack("<H", rng.choice((0, 3)))  # icon-directory count
+        assert unpacker._resources(image, header, extra, 0, len(extra)) == 2  # ParseError becomes an issue
+        restored += unpacker.restored == ["resources"]
+        slowest = max(slowest, time.process_time() - start)
+    assert built and restored
+    assert slowest < 5.0  # CPU seconds for one case: the node and size limits keep every walk short
 
 
 def test_fuzz_unpack_elf(small_elf_pair):

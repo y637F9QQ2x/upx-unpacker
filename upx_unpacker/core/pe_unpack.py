@@ -39,7 +39,7 @@ from __future__ import annotations
 import heapq
 import zlib
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .codecs import NRV_METHODS, METHOD_DEFLATE, METHOD_LZMA, decompress, is_supported_method, lzma_decompress_upx
 from .detect import FORMAT_ARM_PE, PackHeader, UPXInfo
@@ -95,6 +95,9 @@ _QUICK_PROBE = (8, 2, 5, 14)
 _MAX_IMPORT_ENTRIES = 1 << 16
 _MAX_DLLS = 4096
 _MAX_RES_NODES = 1 << 16
+#: Largest rebuilt resource directory (entries plus names): the output limit, and every
+#: offset written into it stays below 2**31.
+_MAX_RES_DIR = 256 * 1024 * 1024
 _MAX_NAME = 4096
 #: Export ordinals and name-ordinal indices are 16-bit values, so no real DLL exceeds this.
 _MAX_EXPORTS = 1 << 16
@@ -683,6 +686,8 @@ class _ResourceTree:
         self.dsize = 0
         self.ssize = 0
         self.nodes = 0
+        #: Name blobs by offset: entries that share a name share one copy of it.
+        self._names: Dict[int, bytes] = {}
         self.root = self._convert(0, 0, 0)
 
     def _read(self, off: int, size: int) -> bytes:
@@ -714,9 +719,15 @@ class _ResourceTree:
                 raise ParseError("unsupported resource structure")
             name = None
             if tnl & 0x80000000:
-                length = u16_at(self._read(tnl & 0x7FFFFFFF, 2), 0)
-                name = self._read(tnl & 0x7FFFFFFF, 2 + 2 * length)
+                noff = tnl & 0x7FFFFFFF
+                name = self._names.get(noff)
+                if name is None:
+                    length = u16_at(self._read(noff, 2), 0)
+                    name = self._names[noff] = self._read(noff, 2 + 2 * length)
+                # build() writes the name once per entry, so it counts once per entry.
                 self.ssize += len(name)
+                if self.dsize + self.ssize > _MAX_RES_DIR:
+                    raise LimitError("resource directory is too large")
             node = self._convert(child & 0x7FFFFFFF, level + 1, tnl if level == 0 else type_id)
             children.append((tnl, name, node))
         self.dsize += 16 + 8 * count
@@ -791,6 +802,33 @@ class _Header:
 
     def set_u32(self, offset: int, value: int) -> None:
         self.blob[offset : offset + 4] = (value & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def _generic_layout(sections: Sequence[Section], rvamin: int, skip: int) -> Tuple[Optional[str], List[int]]:
+    """Check *sections* the way the generic rebuilder will, without copying anything.
+
+    Each section's data is its raw bytes inside the image of *skip* bytes at
+    *rvamin*.  Returns ``(problem, keep)``: *problem* is the message of the
+    :class:`ParseError` that :func:`.pe_rebuild.rebuild_pe` raises for this
+    table (invalid address, or a section overlapping the next one in address
+    order), or None; *keep* is, per section, how many of its bytes the
+    rebuilder keeps (the rest lies under the following section).  The kept
+    ranges are disjoint, so together they never exceed the image.
+    """
+    for index, section in enumerate(sections):
+        if section.virtual_address <= 0 or section.virtual_size < 0 or section.virtual_address > 0xFFFFFFFF:
+            return f"section {index} has an invalid virtual address", []
+    full = [min(s.raw_size, max(skip - (s.virtual_address - rvamin), 0)) for s in sections]
+    keep = list(full)
+    order = sorted(range(len(sections)), key=lambda i: sections[i].virtual_address)
+    for pos in range(len(order) - 1):
+        index = order[pos]
+        section = sections[index]
+        room = sections[order[pos + 1]].virtual_address - section.virtual_address
+        if room <= 0 or room < min(section.virtual_size or full[index], full[index]):
+            return f"section {section.name!r} overlaps the following section", []
+        keep[index] = min(full[index], room)
+    return None, keep
 
 
 # ---------------------------------------------------------------------------
@@ -1132,6 +1170,7 @@ class _PEUnpacker:
                         icondir_count = 0
             if tree.dirsize:
                 if image.uint(o_rva + 12, 4) == 0:
+                    image.offset(o_rva, tree.dirsize)  # must fit before build() allocates it
                     image.write(o_rva, tree.build())
         except ParseError as exc:
             self.msgs.issue(f"resources not restored: {exc}")
@@ -1239,26 +1278,35 @@ class _PEUnpacker:
         payload: bytes,
     ) -> UnpackResult:
         """Fallback: lay the sections out afresh and add a new import section."""
-        specs: List[SectionSpec] = []
         rvamin = image.rvamin
         skip = len(image.data)
+        kept: List[Section] = []
         for section in osections:
-            start = section.virtual_address - rvamin
-            if start < 0 or section.raw_size > self.opts.max_output:
+            if section.virtual_address - rvamin < 0 or section.raw_size > self.opts.max_output:
                 self.msgs.issue(f"section {section.name!r} lies outside the payload; skipped")
                 continue
-            data = bytes(image.data[start : start + section.raw_size]) if start < skip else b""
-            specs.append(SectionSpec(section.name, section.virtual_address, data, section.virtual_size, section.characteristics))
+            kept.append(section)
         overlay = self.buf[self.pe.overlay_offset :]
         oep = header.opt.address_of_entry_point
         blob = bytes(header.blob)
-        try:
-            out = rebuild_pe(self.buf, specs, oep, imports, original_header=blob, overlay=overlay)
-        except ParseError as exc:
-            self.msgs.issue(f"section table unusable ({exc}); emitting one flat section")
+        cancel = self.monitor.should_cancel
+        specs: List[SectionSpec] = []
+        # The stored table is checked before anything is copied: up to 1024 overlapping
+        # sections would otherwise each hold a copy of most of the image.
+        problem, keep = _generic_layout(kept, rvamin, skip)
+        if problem is None:
+            specs = self._generic_specs(image, kept, keep)
+            self.monitor.check()
+            try:
+                out = rebuild_pe(self.buf, specs, oep, imports, original_header=blob, overlay=overlay, should_cancel=cancel)
+            except ParseError as exc:
+                problem = str(exc)
+        if problem is not None:
+            self.msgs.issue(f"section table unusable ({problem}); emitting one flat section")
+            self.monitor.check()
             flat = SectionSpec(".upx", max(rvamin, 0x1000), bytes(image.data), align_up(skip, 0x1000), DEFAULT_CHARACTERISTICS)
             specs = [flat]
-            out = rebuild_pe(self.buf, specs, oep, imports, original_header=blob, overlay=overlay)
+            out = rebuild_pe(self.buf, specs, oep, imports, original_header=blob, overlay=overlay, should_cancel=cancel)
         result = UnpackResult(
             data=out,
             container="pe",
@@ -1275,6 +1323,24 @@ class _PEUnpacker:
         )
         result.restored.extend(self.restored)
         return self.msgs.apply(result)
+
+    def _generic_specs(self, image: _Image, sections: Sequence[Section], keep: Sequence[int]) -> List[SectionSpec]:
+        """Copy the *keep* bytes of every section out of the image (see :func:`_generic_layout`)."""
+        specs: List[SectionSpec] = []
+        total = 0
+        with memoryview(image.data) as view:
+            for index, (section, size) in enumerate(zip(sections, keep)):
+                if not index & 0x3F:
+                    self.monitor.check()
+                total += size
+                if total > self.opts.max_output:
+                    raise LimitError(f"sections of more than {self.opts.max_output} bytes in total")
+                start = section.virtual_address - image.rvamin
+                data = bytes(view[start : start + size]) if size else b""
+                specs.append(
+                    SectionSpec(section.name, section.virtual_address, data, section.virtual_size, section.characteristics)
+                )
+        return specs
 
 
 def unpack_pe(

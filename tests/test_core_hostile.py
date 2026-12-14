@@ -8,9 +8,11 @@ benchmark at the end is opt-in (``UPX_UNPACKER_PERF=1``).
 
 from __future__ import annotations
 
+import functools
 import os
 import struct
 import time
+import tracemalloc
 from dataclasses import replace
 
 import pytest
@@ -21,8 +23,9 @@ from _samples import elf_sample, packed_elf, packed_pe, pe_sample
 from upx_unpacker.core import detect as D
 from upx_unpacker.core import elf_unpack as EU
 from upx_unpacker.core import pe as P
+from upx_unpacker.core import pe_rebuild
 from upx_unpacker.core import pe_unpack as PU
-from upx_unpacker.core.errors import CancelledError, DecompressionError, LimitError
+from upx_unpacker.core.errors import CancelledError, DecompressionError, LimitError, ParseError
 from upx_unpacker.core.results import Messages, Monitor
 from upx_unpacker.core.unpack import UnpackOptions, unpack
 
@@ -37,6 +40,18 @@ class Timer:
 
     def __exit__(self, *exc):
         self.elapsed = time.perf_counter() - self.start
+        return False
+
+
+class CpuTimer:
+    """CPU time of the block, so a busy machine does not trip an algorithmic bound."""
+
+    def __enter__(self):
+        self.start = time.process_time()
+        return self
+
+    def __exit__(self, *exc):
+        self.elapsed = time.process_time() - self.start
         return False
 
 
@@ -193,6 +208,182 @@ def test_resource_data_is_limited_to_twice_the_image():
 def test_resource_restore_can_be_cancelled():
     with pytest.raises(CancelledError):
         _restore_resources(5000, False, 0x100, should_cancel=lambda: True)
+
+
+NAME_CHARS = 0xFFFF  # the longest name a u16 length describes: 2 + 2 * 65535 = 131,072 bytes
+
+
+def _shared_name_section(roots, wide=1):
+    """A resource directory where every entry is named, all with one 65,535-character name.
+
+    root: *roots* entries -> one shared type directory with *wide* entries -> one shared
+    name directory with one entry -> one data entry (at RVA 0, so no data is copied).
+    """
+    types = 16 + 8 * roots
+    names = types + 16 + 8 * wide
+    leaf = names + 24
+    name = (leaf + 16) | 0x80000000
+    blob = bytearray(struct.pack("<IIHHHH", 0, 0, 0, 0, roots, 0))
+    blob += struct.pack("<II", name, types | 0x80000000) * roots
+    blob += struct.pack("<IIHHHH", 0, 0, 0, 0, wide, 0) + struct.pack("<II", name, names | 0x80000000) * wide
+    blob += struct.pack("<IIHHHH", 0, 0, 0, 0, 1, 0) + struct.pack("<II", name, leaf)
+    blob += struct.pack("<IIII", 0, 4, 0, 0)
+    blob += struct.pack("<H", NAME_CHARS) + "A".encode("utf-16-le") * NAME_CHARS
+    return bytes(blob)
+
+
+def _traced_resource_restore(blob):
+    """Restore the resources of a packed file whose resource section is *blob* (see _restore_resources).
+
+    Returns the unpacker, the image, the peak of the memory traced during the restore and its CPU time.
+    """
+    packed = pb.build_pe([(".rsrc", blob, pb.DATA)], 0, extra_dirs={P.DIR_RESOURCE: (0x1000, len(blob))}).data
+    sample = packed_pe(False, 8, 0x26)
+    unpacker = PU._PEUnpacker(packed, D.detect_upx(sample.data), UnpackOptions(), Monitor())
+    skip = PU.payload_header_offset(sample.payload)
+    header = PU._Header(sample.payload[skip : skip + P.NT_HEADERS_SIZE_PE32])
+    header.set_directory(P.DIR_RESOURCE, RES_RVAMIN, 0x100)
+    image = PU._Image(bytearray(RES_IMAGE), RES_RVAMIN)
+    extra = b"\x00\x00"  # icon-directory count
+    with CpuTimer() as timer:
+        tracemalloc.start()
+        try:
+            assert unpacker._resources(image, header, extra, 0, len(extra)) == 2
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    return unpacker, image, peak, timer.elapsed
+
+
+@pytest.mark.parametrize("roots,wide", [(21845, 1), (256, 256)], ids=["65536-nodes", "256x256"])
+def test_resource_names_shared_by_every_entry_are_read_once(roots, wide):
+    # 21,845 roots: exactly the 65,536-node limit, with 65,535 names of 128 KiB each.  Every
+    # entry used to read its own copy of the name (8 GiB) and the rebuilt directory took 16 GiB
+    # more; 256x256 reached about 8 GiB before the node limit stopped it.
+    unpacker, image, peak, elapsed = _traced_resource_restore(_shared_name_section(roots, wide))
+    assert unpacker.msgs.issues == ["resources not restored: resource directory is too large"]
+    assert "resources" not in unpacker.restored and image.data == bytearray(RES_IMAGE)
+    assert peak < 32 * ONE_MIB and elapsed < BOUND
+
+
+def test_resource_directory_larger_than_the_image_is_not_built():
+    # 300 names of 128 KiB make a 39 MB directory for a 48 KiB image: it is refused before
+    # build() allocates it (the write used to fail only after the allocation).
+    unpacker, image, peak, elapsed = _traced_resource_restore(_shared_name_section(100))
+    [issue] = unpacker.msgs.issues
+    assert issue.startswith("resources not restored: RVA range 0x100000+") and issue.endswith("outside the unpacked image")
+    assert image.data == bytearray(RES_IMAGE)
+    assert peak < 8 * ONE_MIB and elapsed < BOUND
+
+
+def test_resource_directory_size_limit_is_a_parse_error():
+    img = P.parse_pe(pb.build_pe([(".rsrc", _shared_name_section(256, 256), pb.DATA)], 0).data)
+    with pytest.raises(LimitError, match="resource directory is too large") as caught:
+        PU._ResourceTree(img, 0x1000, img.sections[0].raw_size)
+    assert isinstance(caught.value, ParseError)  # never OverflowError or MemoryError
+    assert PU._MAX_RES_DIR < 1 << 31  # every offset build() writes fits its 31 bits
+
+
+def _two_named_types(shared):
+    """root -> two named types -> one name directory each -> one leaf each; the names share one blob or not."""
+    blob = bytearray(struct.pack("<IIHHHH", 0, 0, 0, 0, 2, 0) + bytes(16))
+    types, dirs, leaves, names = [], [], [], []
+    for _ in range(2):
+        types.append(len(blob))
+        blob += struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1) + bytes(8)
+    for _ in range(2):
+        dirs.append(len(blob))
+        blob += struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1) + bytes(8)
+    for k in range(2):
+        leaves.append(len(blob))
+        blob += struct.pack("<IIII", 0x1000 + 0x100 * k, 6 + k, 0, 0)
+    for _ in range(1 if shared else 2):
+        names.append(len(blob))
+        blob += struct.pack("<H", 4) + "ICON".encode("utf-16-le")
+    for k in range(2):
+        struct.pack_into("<II", blob, 16 + 8 * k, names[0 if shared else k] | 0x80000000, types[k] | 0x80000000)
+        struct.pack_into("<II", blob, types[k] + 16, 1, dirs[k] | 0x80000000)
+        struct.pack_into("<II", blob, dirs[k] + 16, 0x409, leaves[k])
+    return P.parse_pe(pb.build_pe([(".rsrc", bytes(blob).ljust(0x200, b"\x00"), pb.DATA)], 0).data)
+
+
+def test_shared_resource_names_are_written_once_per_entry():
+    shared = PU._ResourceTree(_two_named_types(True), 0x1000, 0x200)
+    distinct = PU._ResourceTree(_two_named_types(False), 0x1000, 0x200)
+    name = struct.pack("<H", 4) + "ICON".encode("utf-16-le")
+    assert shared.ssize == distinct.ssize == 2 * len(name)
+    rebuilt = shared.build()
+    assert rebuilt == distinct.build() and rebuilt.count(name) == 2
+    img = P.parse_pe(pb.build_pe([(".rsrc", rebuilt.ljust(0x200, b"\x00"), pb.DATA)], 0).data)
+    again = PU._ResourceTree(img, 0x1000, 0x200)
+    assert (again.dsize, again.ssize) == (shared.dsize, shared.ssize)
+    assert [(l.offset, l.size) for l in again.leaves] == [(l.offset, l.size) for l in shared.leaves]
+
+
+# ---------------------------------------------------------------------------
+# PE: thousands of import address tables inside one large section
+# ---------------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=None)
+def _iats_in_one_section(text_size, dlls=4096):
+    """A packed PE with *dlls* imports whose IATs all lie in one .text of *text_size* bytes.
+
+    The stored FileAlignment is 0, so the generic layout writes every IAT back in place.
+    """
+    imports = [(f"D{k:05d}.dll", ["f"]) for k in range(dlls)]
+    original = pb.build_pe([(".text", bytes(text_size), pb.CODE)], 0, imports=imports).data
+
+    def hook(obuf, meta):
+        skip = meta["skip"]
+        struct.pack_into("<I", obuf, skip + 24 + 36, 0)
+        pos = struct.unpack_from("<I", obuf, skip + meta["hdr_size"] + 40 * meta["nsec"])[0]  # cimports
+        for k in range(dlls):
+            struct.pack_into("<I", obuf, pos + 4, 16 * k)  # IAT at .text + 16 * k (stored relative to rvamin)
+            pos += 8 + 3 + 1  # DLL reference and IAT, b"\x01f\x00", end of the DLL
+        assert struct.unpack_from("<I", obuf, pos)[0] == 0
+
+    return pb.pack_pe(original, 15, 0, payload_hook=hook).data
+
+
+def test_iats_of_4096_dlls_in_one_large_section_are_patched_quickly(monkeypatch):
+    # Every in-place IAT used to copy its 16 MiB section twice: 128 GiB of copying here.
+    big_writes = []
+
+    class CountingSpec(pe_rebuild.SectionSpec):
+        def __setattr__(self, field, value):
+            if field == "data" and len(value) >= ONE_MIB:
+                big_writes.append(len(value))
+            super().__setattr__(field, value)
+
+    monkeypatch.setattr(PU, "SectionSpec", CountingSpec)
+    monkeypatch.setattr(pe_rebuild, "SectionSpec", CountingSpec)
+    data = _iats_in_one_section(16 * ONE_MIB)
+    with CpuTimer() as timer:
+        result = unpack(data)
+    assert timer.elapsed < BOUND
+    # The section data is set when it is cut from the image, when it is laid out and once
+    # with all 4096 IATs patched in: never once per DLL.
+    assert len(big_writes) <= 3
+    assert not result.reference_layout and len(result.imports) == 4096
+    img = P.parse_pe(result.data)
+    for k in (0, 1, 2047, 4095):
+        assert (result.imports[k].dll, result.imports[k].iat_rva) == (f"D{k:05d}.dll", 0x1000 + 16 * k)
+        thunk = struct.unpack("<I", img.read_rva(0x1000 + 16 * k, 4))[0]
+        assert img.read_cstring_rva(thunk + 2) == b"f"
+
+
+def test_iat_patching_can_be_cancelled(monkeypatch):
+    state = {"cancel": False}
+    real = PU.rebuild_pe
+
+    def entering(*args, **kwargs):
+        state["cancel"] = True
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(PU, "rebuild_pe", entering)
+    with pytest.raises(CancelledError):
+        unpack(_iats_in_one_section(ONE_MIB), should_cancel=lambda: state["cancel"])
 
 
 # ---------------------------------------------------------------------------

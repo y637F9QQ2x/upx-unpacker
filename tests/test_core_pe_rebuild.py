@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import struct
+import time
 
 import pytest
 
 import _pe_builder as pb
 from _samples import pe_sample
 from upx_unpacker.core import pe as P
-from upx_unpacker.core.errors import LimitError, ParseError
+from upx_unpacker.core import pe_rebuild
+from upx_unpacker.core.errors import CancelledError, LimitError, ParseError
 from upx_unpacker.core.imports import ImportEntry
 from upx_unpacker.core.pe_rebuild import SectionSpec, build_import_section, rebuild_pe
 
@@ -156,6 +158,47 @@ def test_data_longer_than_room_is_trimmed():
     img = P.parse_pe(rebuild_pe(_template(), specs, 0x1000, []))
     assert img.sections[0].virtual_size == 0x1000
     assert img.read_rva(0x1000, 0x1000) == b"\x11" * 0x1000 and img.read_rva(0x2000, 1) == b"\x22"
+
+
+def test_in_place_iat_patches_copy_each_section_once():
+    # 4096 IATs in one 32 MiB section: one copy of the section per patch took minutes.
+    entries = [ImportEntry(f"D{k:05d}.dll", ["f"], 0x1000 + 16 * k) for k in range(4096)]
+    spec = SectionSpec(".text", 0x1000, bytes(32 << 20), 32 << 20, pb.CODE)
+    start = time.process_time()
+    out = rebuild_pe(_template(), [spec], 0x1000, entries)
+    assert time.process_time() - start < 30.0  # CPU time: an algorithmic bound, not a benchmark
+    walked = _walk_imports(out)
+    assert [(dll, names, ft) for dll, names, ft in walked] == [(e.dll, ["f"], e.iat_rva) for e in entries]
+
+
+def test_in_place_iat_patches_replace_the_section_data_once(monkeypatch):
+    writes = []
+
+    class CountingSpec(SectionSpec):
+        def __setattr__(self, field, value):
+            if field == "data" and self.name == ".text":
+                writes.append(len(value))
+            super().__setattr__(field, value)
+
+    monkeypatch.setattr(pe_rebuild, "SectionSpec", CountingSpec)
+    text = CountingSpec(".text", 0x1000, bytes(0x10000), 0x10000, pb.CODE)
+    entries = [ImportEntry(f"D{k:05d}.dll", ["f"], 0x1000 + 16 * k) for k in range(4096)]
+    del writes[:]
+    out = rebuild_pe(_template(), [text], 0x1000, entries)
+    assert writes == [0x10000, 0x10000]  # laid out, then patched once (not once per DLL)
+    assert [ft for _, _, ft in _walk_imports(out)] == [e.iat_rva for e in entries]
+
+
+def test_rebuild_pe_polls_cancellation():
+    spec = SectionSpec(".text", 0x1000, bytes(0x4000), 0x4000, pb.CODE)
+    entries = [ImportEntry(f"D{k:03d}.dll", ["Sleep"], 0x1000 + 16 * k) for k in range(600)]
+    with pytest.raises(CancelledError) as caught:
+        rebuild_pe(_template(), [spec], 0x1000, entries, should_cancel=lambda: True)
+    assert not isinstance(caught.value, ParseError)  # a fallback on ParseError must not swallow it
+    calls = []
+    polled = rebuild_pe(_template(), [spec], 0x1000, entries, should_cancel=lambda: calls.append(1) or False)
+    assert len(calls) == 3  # every 256 in-place IATs
+    assert polled == rebuild_pe(_template(), [spec], 0x1000, entries)
 
 
 def test_minimal_dos_header_fallback():
