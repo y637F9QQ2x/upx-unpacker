@@ -268,6 +268,43 @@ def test_stream_formats(fmt):
     assert result.data == original and result.complete and result.oep == elf_sample(False, False).entry
 
 
+def test_repeated_filter_failures_are_reported_once_per_filter():
+    # Every block names filter 0x81 and holds an out-of-range MRU index, so
+    # undoing the filter fails in each one; up to max_blocks (65536) separate
+    # issues would flood the log, the report and the stored view state.
+    head = elf_sample(False, False).data
+    head += bytes(-len(head) % 64)
+    count = 200
+    original = head + (b"\xe8\x00\x00\x00\x80" + bytes(59)) * count
+    packed = bytearray(eb.pack_stream(original, 8, fmt=10, blocksize=64))
+    pos = detect_upx(bytes(packed)).first_block.offset
+    done = flagged = 0
+    while done < len(original):
+        sz_unc, sz_cpr = struct.unpack_from("<II", packed, pos)
+        if done >= len(head):
+            assert sz_cpr < sz_unc
+            packed[pos + 9 : pos + 11] = b"\x81\x00"  # ftid 0x81 (ctojr, MRU calls), cto8 0
+            flagged += 1
+        done += sz_unc
+        pos += 12 + sz_cpr
+    assert flagged == count
+    result = unpack(bytes(packed))
+    failures = [i for i in result.issues if "MRU index" in i]
+    assert len(failures) == 1 and failures[0].startswith("block at 0x")
+    summary = [i for i in result.issues if "also failed in" in i]
+    assert len(summary) == 1 and f"in {count - 1} more block(s)" in summary[0]
+    assert len(result.issues) < 10 and result.data == original
+    # A single failing block keeps the single, unchanged message.
+    one = bytearray(eb.pack_stream(head + b"\xe8\x00\x00\x00\x80" + bytes(59), 8, fmt=10, blocksize=64))
+    pos = detect_upx(bytes(one)).first_block.offset
+    for _ in range(len(head) // 64):
+        pos += 12 + struct.unpack_from("<I", one, pos + 4)[0]
+    one[pos + 9 : pos + 11] = b"\x81\x00"
+    single = unpack(bytes(one))
+    assert len([i for i in single.issues if "MRU index" in i]) == 1
+    assert not any("also failed in" in i for i in single.issues)
+
+
 def test_stream_format_with_a_script_and_no_end_marker():
     script = b"#!/bin/sh\necho packed shell script\n" * 40
     result = unpack(eb.pack_stream(script, 2, fmt=14, eof=False))

@@ -15,7 +15,7 @@ from upx_unpacker.core import pe_unpack as PU
 from upx_unpacker.core.detect import detect_upx
 from upx_unpacker.core.errors import CancelledError, LimitError, ParseError, TruncatedError, UnsupportedError
 from upx_unpacker.core.report import unpack_status
-from upx_unpacker.core.results import Messages
+from upx_unpacker.core.results import Messages, Monitor
 from upx_unpacker.core.unpack import UnpackOptions, unpack
 
 
@@ -315,6 +315,35 @@ def test_compressed_imports_with_kernel32_ordinal_thunks():
     assert flagged[0].names[1] == "#thunk:0x1234"
 
 
+def test_compressed_import_parsing_polls_cancellation():
+    # Thousands of thunk entries each search the packed sections: the loop
+    # must stay cancellable (up to 65536 entries x 1024 sections otherwise).
+    img, _ = _import_fixture()
+    count = 5000
+    table = struct.pack("<II", 0x10, 0x100) + (b"\xfe" + struct.pack("<I", 0x40)) * count + b"\x00" + bytes(4)
+    image = PU._Image(bytearray(table + bytes(64)), 0x1000)
+    polls = []
+    with pytest.raises(CancelledError):
+        PU._parse_imports(image, 0, img, 0x1000, 4, 1 << 31, Messages(), should_cancel=lambda: polls.append(1) or True)
+    assert polls == [1]  # the first poll, after 1024 entries, stops it
+    polls.clear()
+    dlls = PU._parse_imports(image, 0, img, 0x1000, 4, 1 << 31, Messages(),
+                             should_cancel=lambda: polls.append(1) or False)
+    assert len(dlls[0][2]) == count and len(polls) == count // 1024
+    # The unpacker passes its own cancel hook, and cancellation is not turned into an issue.
+    area = bytearray(0x100)
+    area[0x10:0x1D] = b"KERNEL32.DLL\x00"
+    struct.pack_into("<I", area, 0x40, 0x1234)
+    _, unpacker, _, _, _ = _unpacker_and_payload()
+    raw = bytearray(pb.build_pe([(".imp", bytes(area), pb.DATA)], 0).data)
+    struct.pack_into("<II", raw, P.parse_pe(bytes(raw)).optional.offset + 96 + 8 * P.DIR_IMPORT, 0x1000, 0x100)
+    unpacker.pe = P.parse_pe(bytes(raw))
+    assert unpacker.pe.optional.directory(P.DIR_IMPORT) == (0x1000, 0x100)
+    unpacker.monitor.should_cancel = lambda: True
+    with pytest.raises(CancelledError):
+        unpacker._imports(image, 0, 4, 1 << 31)
+
+
 @pytest.mark.parametrize("cut", [2, 6, 9, 14, 19, 22])
 def test_compressed_import_truncation(cut):
     img, table = _import_fixture()
@@ -544,6 +573,90 @@ def test_reloc_and_export_failures_become_issues():
     unpacker._exports(image, moved)
     assert any("export directory not rebuilt" in i for i in unpacker.msgs.issues)
     assert "exports" not in unpacker.restored
+
+
+def test_payload_probe_reads_the_file_in_place(monkeypatch):
+    # Probing runs for up to ~160 start offsets; copying the rest of a large
+    # file for each one dominated the time and doubled the peak memory.
+    import types
+    import zlib
+
+    buf = bytes(range(256)) * 64
+    start = 100
+    seen = []
+    real_nrv, real_lzma = PU.nrv_decompress_ex, PU.lzma_decompress_upx
+
+    def nrv_spy(src, *args, offset=0, **kwargs):
+        seen.append(("nrv", src is buf, offset))
+        return real_nrv(src, *args, offset=offset, **kwargs)
+
+    def lzma_spy(src, *args, offset=0, **kwargs):
+        seen.append(("lzma", src is buf, offset))
+        return real_lzma(src, *args, offset=offset, **kwargs)
+
+    class Inflate:
+        def __init__(self, wbits):
+            self.inner = zlib.decompressobj(wbits)
+
+        def decompress(self, data, limit):
+            seen.append(("deflate", isinstance(data, memoryview) and data.obj is buf, len(buf) - len(data)))
+            return self.inner.decompress(data, limit)
+
+    monkeypatch.setattr(PU, "nrv_decompress_ex", nrv_spy)
+    monkeypatch.setattr(PU, "lzma_decompress_upx", lzma_spy)
+    monkeypatch.setattr(PU, "zlib", types.SimpleNamespace(decompressobj=Inflate, error=zlib.error))
+    assert PU._probe_pe_payload(buf, start, 1 << 16, None, Monitor()) is None
+    assert {kind for kind, _, _ in seen} == {"nrv", "lzma", "deflate"}
+    assert all(same and offset == start for _, same, offset in seen), seen
+    seen.clear()
+    assert PU._probe_pe_payload(buf, len(buf) + 1, 1 << 16, None, Monitor()) is None and not seen
+
+
+def _repeated_name_export_pe(count, length):
+    """An export directory whose *count* names and functions all point at one *length*-byte string."""
+    exp_rva = 0x1000
+    funcs = exp_rva + 40
+    names = funcs + 4 * count
+    ords = names + 4 * count
+    text = ords + 2 * count
+    body = bytearray(40)
+    struct.pack_into("<IIHHIIIIIII", body, 0, 0, 0, 0, 0, text, 1, count, count, funcs, names, ords)
+    body += struct.pack(f"<{count}I", *([text] * count)) * 2 + bytes(2 * count) + b"A" * length + b"\x00"
+    raw = bytes(body).ljust((len(body) + 0x1FF) & ~0x1FF, b"\x00")
+    built = pb.build_pe([(".edata", raw, pb.DATA)], 0, extra_dirs={P.DIR_EXPORT: (exp_rva, len(body))})
+    return P.parse_pe(built.data), len(body)
+
+
+def test_export_rebuild_is_bounded_by_the_room_in_the_image(monkeypatch):
+    # Every name and forwarder repeats one 4000-byte string: unbounded, the
+    # rebuilt blob is count * 2 * 4001 bytes (about 32 MiB here, over 512 MiB at
+    # the 65536-entry cap) although the image has only a few KiB of room.
+    pe, size = _repeated_name_export_pe(4096, 4000)
+    reads = []
+    real = PU._packed_cstring
+    monkeypatch.setattr(PU, "_packed_cstring", lambda p, rva, *a: reads.append(rva) or real(p, rva, *a))
+    with pytest.raises(LimitError, match="does not fit"):
+        PU._rebuild_exports(pe, 0x1000, size, 0x8000, room=0x10000)
+    assert len(reads) <= 2  # identical strings are read once, and the loop stops at the first overflow
+    with pytest.raises(LimitError, match="does not fit"):
+        PU._rebuild_exports(pe, 0x1000, size, 0x8000, room=39)  # not even the fixed tables fit
+    small, small_size = _repeated_name_export_pe(3, 10)
+    exact = PU._rebuild_exports(small, 0x1000, small_size, 0x8000)
+    assert PU._rebuild_exports(small, 0x1000, small_size, 0x8000, room=len(exact)) == exact
+    with pytest.raises(LimitError, match="does not fit"):
+        PU._rebuild_exports(small, 0x1000, small_size, 0x8000, room=len(exact) - 1)
+    # Through the unpacker: the image room is passed down and the failure is an issue.
+    _, unpacker, _, header, image = _unpacker_and_payload()
+    unpacker.pe = pe
+    header.set_directory(P.DIR_EXPORT, image.rvamin + 0x800, size)
+    reads.clear()
+    unpacker._exports(image, header)
+    assert any("does not fit in the unpacked image" in i for i in unpacker.msgs.issues)
+    assert "exports" not in unpacker.restored and len(reads) <= 2
+    below = PU._Header(bytes(header.blob))
+    below.set_directory(P.DIR_EXPORT, image.rvamin - 0x10, size)
+    unpacker._exports(image, below)
+    assert any("lies outside the unpacked image" in i for i in unpacker.msgs.issues)
 
 
 def test_moved_export_directory_is_rebuilt_at_its_original_rva():

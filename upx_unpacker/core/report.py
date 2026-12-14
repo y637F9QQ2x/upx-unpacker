@@ -99,7 +99,7 @@ def _table(rows: Sequence[Tuple[str, str]]) -> str:
 
 
 def detection_markdown(info: Optional[UPXInfo], name: str = "") -> str:
-    title = f"# UPX detection{': ' + name if name else ''}\n\n"
+    title = f"# UPX detection{_title_name(name)}\n\n"
     if info is None:
         return title + "No UPX structures were found in this file.\n"
     ph = info.packheader
@@ -163,9 +163,24 @@ def unpack_summary(result: UnpackResult, path: Optional[str] = None) -> str:
     )
 
 
-def _bullets(items: Iterable[str]) -> List[str]:
-    lines = [f"- {item}" for item in items]
+#: Issues and notes quote names from the file; they are escaped but not shortened.
+_MESSAGE_LIMIT = 4096
+
+
+def _bullets(items: Iterable[str], *, escape: bool = False) -> List[str]:
+    lines = [f"- {_md(item, _MESSAGE_LIMIT) if escape else item}" for item in items]
     return lines or ["- none"]
+
+
+def _title_name(name: str) -> str:
+    return ": " + _md(name) if name else ""
+
+
+def _code_cell(text: str) -> str:
+    """A table cell that shows *text* as code, or escaped when a code span cannot hold it."""
+    if any(char in text for char in "`|\r\n"):
+        return _md(text, _MESSAGE_LIMIT)
+    return f"`{text}`"
 
 
 def unpack_markdown(
@@ -175,7 +190,7 @@ def unpack_markdown(
     name: str = "",
     annotations: Optional[Sequence[str]] = None,
 ) -> str:
-    title = f"# UPX unpack result{': ' + name if name else ''}\n"
+    title = f"# UPX unpack result{_title_name(name)}\n"
     lines = [
         title,
         "| Field | Value |",
@@ -199,7 +214,7 @@ def unpack_markdown(
     if result.restored:
         lines.append(f"| Restored | {', '.join(result.restored)} |")
     if path:
-        lines.append(f"| Written to | `{path}` |")
+        lines.append(f"| Written to | {_code_cell(path)} |")
     if result.sections:
         lines.append(f"| Sections | {', '.join(_md(name) for name in result.sections)} |")
     if annotations is not None:
@@ -213,7 +228,7 @@ def unpack_markdown(
                 + (" ..." if len(entry.names) > 20 else "")
             )
     lines.append("\n## Problems that affect the output\n")
-    lines.extend(_bullets(result.issues))
+    lines.extend(_bullets(result.issues, escape=True))
     lines.append("\n## Notes\n")
-    lines.extend(_bullets(result.notes))
+    lines.extend(_bullets(result.notes, escape=True))
     return "\n".join(lines) + "\n"

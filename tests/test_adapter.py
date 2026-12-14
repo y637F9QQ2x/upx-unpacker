@@ -331,6 +331,35 @@ def test_write_output(tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["out.bin"]  # no temporary files left behind
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_write_output_keeps_the_permission_bits(tmp_path):
+    # The temporary file is created 0600; an unpacked executable must stay
+    # executable (as with upx -d) instead of failing with "Permission denied".
+    source = tmp_path / "app"
+    source.write_bytes(b"packed")
+    os.chmod(source, 0o4755)  # setuid is never copied
+    target = tmp_path / "app.unpacked"
+    A.write_output(str(target), b"unpacked", source=str(source))
+    assert os.stat(target).st_mode & 0o7777 == 0o755
+    os.chmod(target, 0o750)
+    A.write_output(str(target), b"again", source=str(source))  # an overwritten file keeps its own mode
+    assert os.stat(target).st_mode & 0o7777 == 0o750
+    alone = tmp_path / "alone.bin"
+    A.write_output(str(alone), b"x", source=str(tmp_path / "gone"))  # nothing to copy: stays private
+    assert os.stat(alone).st_mode & 0o777 == 0o600
+
+
+def test_output_mode_is_left_alone_on_windows(tmp_path, monkeypatch):
+    source = tmp_path / "app.exe"
+    source.write_bytes(b"x")
+    monkeypatch.setattr(A.os, "name", "nt")
+    assert A._output_mode(str(tmp_path / "out.exe"), str(source)) is None
+    monkeypatch.undo()
+    expected = None if os.name == "nt" else os.stat(source).st_mode & 0o777
+    assert A._output_mode(str(tmp_path / "out.exe"), str(source)) == expected
+    assert A._output_mode(str(tmp_path / "out.exe"), None) is None
+
+
 def test_write_output_cleans_up_on_failure(tmp_path, monkeypatch):
     def failing_replace(src, dst):
         raise OSError("disk full")
@@ -384,6 +413,72 @@ def test_transform_cancellation_is_logged(monkeypatch):
     assert A.make_transform_class()().decode(packed_pe(False, 8, 0x26).data) is None
     assert any("transform cancelled" in message for _, message in bn.logs)
     assert not any("crashed" in message for _, message in bn.logs)
+
+
+def test_transform_stops_at_its_time_limit(monkeypatch):
+    # Binary Ninja runs a Transform synchronously and cannot cancel it, so on
+    # the UI thread the transform passes unpack() a deadline instead of no
+    # cancel hook at all.
+    bn._set_ui_enabled(True)
+    bn._set_main_thread(True)
+    hooks = []
+
+    def slow(data, opts=None, *, should_cancel=None, **kwargs):
+        hooks.append(should_cancel)
+        assert should_cancel is not None and not should_cancel()  # within the limit
+        monkeypatch.setattr(A, "TRANSFORM_TIME_LIMIT", -1.0)
+        clock = A.time.monotonic
+        monkeypatch.setattr(A.time, "monotonic", lambda: clock() + 3600.0)  # an hour later
+        if should_cancel():
+            raise CancelledError("unpacking cancelled")
+        return unpack(data, opts)  # pragma: no cover - the deadline has passed
+
+    monkeypatch.setattr(A, "unpack", slow)
+    assert A.make_transform_class()().decode(packed_pe(False, 8, 0x26).data) is None
+    assert len(hooks) == 1
+    assert any("transform cancelled" in message and "Unpack to File" in message
+               for level, message in bn.logs if level == "warn")
+    monkeypatch.undo()
+    assert 0 < A.TRANSFORM_TIME_LIMIT <= 60
+    seen = []
+    real = A.unpack
+    monkeypatch.setattr(A, "unpack", lambda data, opts=None, **kw: seen.append(kw.get("should_cancel")) or real(data, opts, **kw))
+    packed = packed_pe(False, 8, 0x26).data
+    assert A.make_transform_class()().decode(packed) == unpack(packed).data and callable(seen[0])
+
+
+@pytest.mark.parametrize("ui,main", [(False, False), (False, True), (True, False)])
+def test_transform_off_the_ui_thread_has_no_time_limit(monkeypatch, ui, main):
+    # Headless scripts and background threads can run a long, valid unpack
+    # (e.g. an 80 MiB image) to the end, as before; only the UI thread is limited.
+    bn._set_ui_enabled(ui)
+    bn._set_main_thread(main)
+    monkeypatch.setattr(A, "TRANSFORM_TIME_LIMIT", -1.0)  # any deadline would already have passed
+    seen = []
+    real = A.unpack
+    monkeypatch.setattr(A, "unpack", lambda data, opts=None, **kw: seen.append(kw.get("should_cancel")) or real(data, opts, **kw))
+    packed = packed_pe(False, 8, 0x26).data
+    assert A.make_transform_class()().decode(packed) == unpack(packed).data
+    assert seen == [None]
+    assert not any("transform cancelled" in message for _, message in bn.logs)
+
+
+def test_on_ui_thread_detection(monkeypatch):
+    assert A._on_ui_thread() is False  # headless
+    bn._set_ui_enabled(True)
+    assert A._on_ui_thread() is False  # UI, but a background thread
+    bn._set_main_thread(True)
+    assert A._on_ui_thread() is True
+
+    def broken():
+        raise RuntimeError("no core")
+
+    monkeypatch.setattr(bn, "is_main_thread", broken)
+    assert A._on_ui_thread() is True  # cannot tell: protect the UI
+    monkeypatch.delattr(bn, "is_main_thread")
+    assert A._on_ui_thread() is True
+    monkeypatch.setattr(bn, "core_ui_enabled", broken)
+    assert A._on_ui_thread() is False
 
 
 def test_transform_unavailable(monkeypatch):

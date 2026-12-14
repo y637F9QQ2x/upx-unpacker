@@ -32,6 +32,23 @@ def raw_stream(data, lc=3, lp=0, pb=2, end_marker=False):
     return lzma.compress(data, format=lzma.FORMAT_RAW, filters=filters)
 
 
+def test_literal_tables_are_allocated_per_used_context():
+    # lc=8 lp=4 has 0x300 << 12 literal probabilities (3 million list slots,
+    # about 25 MB): a tiny block must not pay for all of them on every call.
+    import tracemalloc
+
+    stream = raw_stream(b"tiny block", 3, 0, 2)
+    tracemalloc.start()
+    try:
+        lzma_py.lzma1_decompress(stream, 32, 8, 4, 0, partial=True)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1 << 20
+    data = SAMPLES["binary"]
+    assert lzma_py.lzma1_decompress(raw_stream(data, 4, 0, 2), len(data), 4, 0, 2) == data
+
+
 @pytest.mark.parametrize("name", sorted(SAMPLES))
 @pytest.mark.parametrize("props", [(3, 0, 2), (0, 2, 0), (4, 0, 4), (1, 3, 1)])
 def test_matches_liblzma(name, props):

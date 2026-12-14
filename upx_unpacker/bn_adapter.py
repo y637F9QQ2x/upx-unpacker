@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import tempfile
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -54,6 +55,11 @@ OEP_COMMENT = (
     "original entry point after UPX decompression - this view is still packed, "
     "so the code is not here yet; open the unpacked file (Unpack to File) to analyse it"
 )
+
+#: Seconds the UPX Transform may run on the UI thread: Binary Ninja calls it
+#: synchronously there and offers no way to cancel it, so hostile input must not
+#: freeze the UI for minutes.  Other threads (headless scripts) are not limited.
+TRANSFORM_TIME_LIMIT = 30.0
 
 #: Bytes read from each end of the file by :func:`looks_packed`.
 _PROBE_WINDOW = 64 * 1024
@@ -667,16 +673,38 @@ def _discard_temporary(path: str) -> None:
         os.unlink(path)
 
 
+def _output_mode(target: str, source: Optional[str]) -> Optional[int]:
+    """Permission bits for the output: the replaced file's, else the input's (POSIX only).
+
+    The temporary file is created with mode 0600, so without this an unpacked
+    executable would lose its execute and group/other bits (``upx -d`` keeps
+    them).  setuid/setgid/sticky bits are never copied.  ``None`` keeps 0600.
+    """
+    if os.name == "nt":  # chmod only toggles the read-only flag there
+        return None
+    for candidate in (target, source):
+        if candidate:
+            try:
+                return os.stat(candidate).st_mode & 0o777
+            except (OSError, ValueError):
+                continue
+    return None
+
+
 def write_output(path: str, data: bytes, *, source: Optional[str] = None) -> str:
     """Atomically write *data* to *path*; refuses to overwrite *source*."""
     target = os.path.abspath(path)
     if source and same_file(target, source):
         raise ValueError("refusing to overwrite the input file")
     directory = os.path.dirname(target) or "."
+    mode = _output_mode(target, source)
     fd, temp = tempfile.mkstemp(prefix=".upx-", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+        if mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(temp, mode)
         os.replace(temp, target)
     except BaseException:
         _discard_temporary(temp)
@@ -687,6 +715,22 @@ def write_output(path: str, data: bytes, *, source: Optional[str] = None) -> str
 # ---------------------------------------------------------------------------
 # Transform
 # ---------------------------------------------------------------------------
+
+
+def _on_ui_thread() -> bool:
+    """True when running on Binary Ninja's UI thread (e.g. from the Transform menu)."""
+    try:
+        if not binaryninja.core_ui_enabled():
+            return False
+    except Exception:
+        return False
+    probe = getattr(binaryninja, "is_main_thread", None)
+    if probe is None:  # cannot tell: protect the UI
+        return True
+    try:
+        return bool(probe())
+    except Exception:
+        return True
 
 
 def make_transform_class(options_factory: Callable[[], UnpackOptions] = get_options) -> Optional[type]:
@@ -705,15 +749,27 @@ def make_transform_class(options_factory: Callable[[], UnpackOptions] = get_opti
 
         def perform_decode(self, data: Any, params: Any) -> Optional[bytes]:
             # Runs synchronously on the calling thread (the UI thread from the Transform
-            # menu): refuse input above the configured limit before copying it.
+            # menu): refuse input above the configured limit before copying it.  On
+            # the UI thread, which nothing can cancel, also stop after
+            # TRANSFORM_TIME_LIMIT seconds; other threads keep running to the end.
+            limited = _on_ui_thread()
+            deadline = time.monotonic() + TRANSFORM_TIME_LIMIT
+            should_cancel = (lambda: time.monotonic() > deadline) if limited else None
             try:
                 opts = options_factory()
                 if len(data) > opts.max_output:
                     log_warn(f"transform skipped: {len(data)} bytes exceed the configured limit; {LIMIT_HINT}")
                     return None
-                result = unpack(bytes(data), opts)
+                result = unpack(bytes(data), opts, should_cancel=should_cancel)
             except CancelledError:
-                log_info("transform cancelled")
+                if limited and time.monotonic() > deadline:
+                    log_warn(
+                        f"transform cancelled: it ran longer than {TRANSFORM_TIME_LIMIT:g} s and cannot be "
+                        "cancelled from the Transform menu; use Plugins > UPX Unpacker > Unpack to File..., "
+                        "which runs in the background and can be cancelled"
+                    )
+                else:
+                    log_info("transform cancelled")
                 return None
             except ParseError as exc:
                 log_warn(f"transform failed: {explain_error(exc)}")

@@ -972,6 +972,8 @@ def guess_filter(
     baseline, total = _branch_score(buf, machine, _RE_CALL_JMP, should_cancel=should_cancel)
     if total < _MIN_BRANCHES:
         return None
+    # Only the scores are kept: holding every candidate's output until the
+    # winner is known would cost one full copy of the code per candidate.
     scored = []
     for fid in candidates:
         _cancel(should_cancel)
@@ -985,16 +987,18 @@ def guess_filter(
             out = unfilter(buf, fid, addvalue, cto8, should_cancel=should_cancel)
         except (FilterError, LimitError):  # pragma: no cover - inputs are validated above
             continue
-        scored.append((_branch_score(out, machine, _RE_CALL_JMP, should_cancel=should_cancel)[0], fid, cto8, out))
+        scored.append((_branch_score(out, machine, _RE_CALL_JMP, should_cancel=should_cancel)[0], fid, cto8))
+        del out
     if not scored:  # pragma: no cover - some candidate always examines the scanned opcodes
         return None
     top = max(item[0] for item in scored)
-    score, fid, cto8, out = next(item for item in scored if item[0] >= top - _GUESS_MARGIN)
+    score, fid, cto8 = next(item for item in scored if item[0] >= top - _GUESS_MARGIN)
     # The winner must also close a good part of the gap to a perfect score
     # (unfiltered code already scores high).
     if score - baseline < max(_GUESS_MIN_GAIN, (1.0 - baseline) * 0.3):
         return None
-    return fid, cto8, out
+    _cancel(should_cancel)
+    return fid, cto8, unfilter(buf, fid, addvalue, cto8, should_cancel=should_cancel)
 
 
 def guess_cto8(data: BytesLike, filter_id: int, *, should_cancel: _CancelCallback = None) -> Optional[int]:

@@ -6,7 +6,7 @@ import zlib
 import pytest
 
 import _nrv_ref as ref
-from upx_unpacker.core import codecs
+from upx_unpacker.core import codecs, nrv
 from upx_unpacker.core.errors import DecompressionError, LimitError, ParseError, UnsupportedError
 
 SAMPLE = b"UPX method dispatch sample " * 200 + bytes(range(256))
@@ -106,6 +106,28 @@ def test_lzma_without_the_lzma_module(monkeypatch):
     assert prefix and SAMPLE.startswith(prefix)
     with pytest.raises(UnsupportedError, match="lzma module"):
         codecs.lzma_compress_upx(SAMPLE)
+
+
+@pytest.mark.parametrize("with_liblzma", [True, False])
+def test_streams_are_decoded_in_place_at_an_offset(monkeypatch, with_liblzma):
+    # Probing a PE payload tries many start offsets; the decoders read the
+    # stream at an offset instead of being handed a copy of the rest of the file.
+    lead = b"\xa5" * 37
+    block = codecs.lzma_compress_upx(SAMPLE)
+    if not with_liblzma:
+        monkeypatch.setattr(codecs, "lzma", None)
+    for exact in (True, False):
+        assert codecs.lzma_decompress_upx(lead + block, len(SAMPLE), exact=exact, offset=len(lead)) == SAMPLE
+    with pytest.raises(ParseError):
+        codecs.lzma_decompress_upx(lead + block, len(SAMPLE), offset=len(lead) + len(block) + 1)
+    with pytest.raises(DecompressionError, match="shorter than its header"):
+        codecs.lzma_decompress_upx(lead + block, len(SAMPLE), offset=len(lead) + len(block) - 1)
+    stream = ref.compress(SAMPLE, "2e")
+    out, used = nrv.nrv_decompress_ex(lead + stream + b"tail", len(SAMPLE), "2e", offset=len(lead))
+    assert (out, used) == nrv.nrv_decompress_ex(stream + b"tail", len(SAMPLE), "2e") and out == SAMPLE
+    for bad in (-1, len(lead + stream) + 1, True):
+        with pytest.raises(ParseError):
+            nrv.nrv_decompress_ex(lead + stream, len(SAMPLE), "2e", offset=bad)
 
 
 def test_dispatch_rejects_unsupported_and_bad_sizes():

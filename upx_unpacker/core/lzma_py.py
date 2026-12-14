@@ -12,7 +12,7 @@ callback and raises :class:`~.errors.DecompressionError` /
 
 from __future__ import annotations
 
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from .errors import CancelledError, DecompressionError, LimitError, TruncatedError
 from .reader import BytesLike, as_bytes
@@ -149,7 +149,10 @@ def lzma1_decompress(
         raise LimitError("negative output size")
     data = as_bytes(src)
     rc = _Range(data, offset)
-    literal_probs = [_PROB_INIT] * (0x300 << (lc + lp))
+    # One 0x300-entry table per literal context, created on first use: the full
+    # set (0x300 << (lc + lp) entries, 3 million for lc=8 lp=4) would otherwise
+    # be initialised on every call, however few bytes the block holds.
+    literal_tables: Dict[int, List[int]] = {}
     is_match = [_PROB_INIT] * (_NUM_STATES << _POS_BITS_MAX)
     is_rep = [_PROB_INIT] * _NUM_STATES
     is_rep_g0 = [_PROB_INIT] * _NUM_STATES
@@ -175,7 +178,10 @@ def lzma1_decompress(
             pos_state = len(out) & pb_mask
             if not rc.bit(is_match, (state << _POS_BITS_MAX) + pos_state):
                 prev = out[-1] if out else 0
-                base = 0x300 * (((len(out) & lp_mask) << lc) + (prev >> (8 - lc)))
+                context = ((len(out) & lp_mask) << lc) + (prev >> (8 - lc))
+                literal_probs = literal_tables.get(context)
+                if literal_probs is None:
+                    literal_probs = literal_tables[context] = [_PROB_INIT] * 0x300
                 symbol = 1
                 if state >= 7:
                     if rep0 >= len(out):
@@ -184,12 +190,12 @@ def lzma1_decompress(
                     while symbol < 0x100:
                         match_bit = (match_byte >> 7) & 1
                         match_byte <<= 1
-                        bit = rc.bit(literal_probs, base + ((1 + match_bit) << 8) + symbol)
+                        bit = rc.bit(literal_probs, ((1 + match_bit) << 8) + symbol)
                         symbol = (symbol << 1) | bit
                         if match_bit != bit:
                             break
                 while symbol < 0x100:
-                    symbol = (symbol << 1) | rc.bit(literal_probs, base + symbol)
+                    symbol = (symbol << 1) | rc.bit(literal_probs, symbol)
                 out.append(symbol & 0xFF)
                 state = 0 if state < 4 else state - 3 if state < 10 else state - 6
                 continue

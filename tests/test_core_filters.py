@@ -190,6 +190,31 @@ def test_guess_filter_recovers_x86_filters():
     assert F.guess_filter(NOP * 100, 0, 0x014C) is None  # too few calls
 
 
+def test_guess_filter_keeps_at_most_one_candidate_output_alive(monkeypatch):
+    # Every candidate output is a full copy of the code: holding all of them
+    # until the winner is chosen costs about 11x the code size for i386.
+    code = code_bytes(5, 6000, call_ratio=0.1)
+    filtered = F.apply_filter(code, 0x26, 0x1000)
+    live = [0, 0]
+
+    class Tracked(bytes):
+        def __del__(self):
+            live[0] -= 1
+
+    real = F.unfilter
+
+    def counting(*args, **kwargs):
+        out = Tracked(real(*args, **kwargs))
+        live[0] += 1
+        live[1] = max(live[1], live[0])
+        return out
+
+    monkeypatch.setattr(F, "unfilter", counting)
+    guessed = F.guess_filter(filtered.data, 0x1000, 0x014C)
+    assert guessed is not None and guessed[2] == code
+    assert live[1] == 1  # one candidate output at a time, plus the re-decoded winner after them
+
+
 def test_guess_filter_arm64_and_no_32_bit_arm():
     words = []
     for index in range(400):

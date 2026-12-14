@@ -672,6 +672,9 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
 
 
 _RE_ID = re.compile(rb"\$Id: UPX (\d{1,2}\.\d{2})")
+#: Longest possible _RE_ID match (``$Id: UPX 99.99``) and the search window size.
+_ID_MAX_LEN = 14
+_ID_WINDOW = 1 << 20
 _RE_PE_VERSION = re.compile(rb"(\d{1,2}\.\d{2})\x00$")
 
 
@@ -683,25 +686,36 @@ def release_name(ident: str) -> str:
     return ident
 
 
-def find_release(data: BytesLike, packheader: Optional[PackHeader] = None) -> str:
+def find_release(
+    data: BytesLike, packheader: Optional[PackHeader] = None, *, should_cancel: _CancelCallback = None
+) -> str:
     """Return the UPX release that packed *data* (``""`` if no identification survived).
 
     PE files carry the version right in front of the PackHeader (``4.24`` and a NUL);
-    Unix files keep the ``$Id: UPX x.yz`` string of the loader.
+    Unix files keep the ``$Id: UPX x.yz`` string of the loader.  That string is
+    searched for in windows (one regex call over a large buffer would hold the
+    GIL), polling *should_cancel* between them.
     """
     buf = as_bytes(data)
     if packheader is not None and packheader.offset >= 4:
         match = _RE_PE_VERSION.search(buf[max(0, packheader.offset - 8) : packheader.offset])
         if match:
             return release_name(match.group(1).decode("ascii"))
-    match = _RE_ID.search(buf)
-    return release_name(match.group(1).decode("ascii")) if match else ""
+    size = len(buf)
+    for lo in range(0, max(size, 1), _ID_WINDOW):
+        _cancel(should_cancel)
+        # Windows overlap by the longest match less one byte, so a match that
+        # crosses a boundary is found whole in the next window.
+        match = _RE_ID.search(buf, max(0, lo - (_ID_MAX_LEN - 1)), min(size, lo + _ID_WINDOW))
+        if match:
+            return release_name(match.group(1).decode("ascii"))
+    return ""
 
 
-def _with_release(info: Optional[UPXInfo], buf: bytes) -> Optional[UPXInfo]:
+def _with_release(info: Optional[UPXInfo], buf: bytes, should_cancel: _CancelCallback = None) -> Optional[UPXInfo]:
     if info is None:
         return None
-    release = find_release(buf, info.packheader)
+    release = find_release(buf, info.packheader, should_cancel=should_cancel)
     return replace(info, release=release) if release else info
 
 
@@ -710,14 +724,15 @@ def detect_upx(data: BytesLike, *, should_cancel: _CancelCallback = None) -> Opt
 
     Returns ``None`` when nothing UPX-like is found.  Never raises for
     malformed input.  *should_cancel* is polled while ELF block chains are
-    searched and probed; returning True raises :class:`~.errors.CancelledError`.
+    searched and probed and while the release string is searched for;
+    returning True raises :class:`~.errors.CancelledError`.
     """
     buf = as_bytes(data)
     try:
         if is_pe(buf):
-            return _with_release(_pe_detect(buf), buf)
+            return _with_release(_pe_detect(buf), buf, should_cancel)
         if buf[:4] == ELF_MAGIC:
-            return _with_release(_elf_detect(buf, should_cancel), buf)
+            return _with_release(_elf_detect(buf, should_cancel), buf, should_cancel)
     except ParseError:  # pragma: no cover - defensive, parsers are guarded above
         return None
     headers = find_packheaders(buf)

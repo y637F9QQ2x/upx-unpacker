@@ -448,6 +448,89 @@ def test_gap_search_can_be_cancelled():
         unpacker._locate_gaps(gap, (struct.unpack("<I", key)[0],), [])
 
 
+def _planted_gap_headers(count):
+    """A packed ELF with *count* copies of its first gap block header, each followed by junk, before the gap data."""
+    packed = eb.pack_elf(elf_sample(True, False).data, 8)
+    gap = packed.gap_offset
+    planted = (packed.data[gap : gap + 12] + b"\xff" * 4) * count
+    return packed.data[:gap] + planted + packed.data[gap:], gap, packed.data[gap : gap + 4]
+
+
+def test_gap_search_trial_decodes_share_one_budget(monkeypatch):
+    # Each planted header passes the cheap checks and costs a full trial
+    # decode of a whole block; with 64 MiB blocks that is about 0.1 s each,
+    # so 4096 hits per expected size could take many minutes.
+    data, gap, key = _planted_gap_headers(300)
+    size = struct.unpack("<I", key)[0]
+    decoded = []
+    real = EU.decompress
+
+    def counting(method, buf, sz_unc, **kwargs):
+        decoded.append(sz_unc)
+        return real(method, buf, sz_unc, **kwargs)
+
+    monkeypatch.setattr(EU, "decompress", counting)
+    monkeypatch.setattr(EU, "_MIN_GAP_BUDGET", 0)  # the budget is then four blocks
+    unpacker = EU._ElfUnpacker(data, D.detect_upx(data), UnpackOptions(), Monitor())
+    with pytest.raises(DecompressionError, match="gave up"):
+        unpacker._locate_gaps(gap, (size,), [])
+    # The four-block budget, plus the two unbudgeted direct tries at pos and its 4-aligned value.
+    assert sum(decoded) <= (4 + 2) * size
+    # A budget that still covers the real block finds it after the planted ones.
+    monkeypatch.undo()
+    clean, gap2, key2 = _planted_gap_headers(3)
+    unpacker = EU._ElfUnpacker(clean, D.detect_upx(clean), UnpackOptions(), Monitor())
+    assert unpacker._locate_gaps(gap2, (struct.unpack("<I", key2)[0],), []) == gap2 + 3 * 16
+
+
+def test_gap_search_keeps_a_hit_found_before_the_budget_ran_out(monkeypatch):
+    # The first expected size finds the real block after three planted headers
+    # (four trial decodes use the whole four-block budget); the next size's
+    # candidate then exceeds the budget.  The search stops there and returns
+    # the hit it already has (the earliest one) instead of failing.
+    clean, gap, key = _planted_gap_headers(3)
+    size = struct.unpack("<I", key)[0]
+    other = size - 4
+    header = bytearray(clean[gap + 16 : gap + 28])  # a planted copy of the real header
+    assert struct.unpack_from("<I", header, 4)[0] <= other  # sz_cpr: still a plausible header
+    struct.pack_into("<I", header, 0, other)
+    data = clean[:gap] + bytes(header) + b"\xff" * 4 + clean[gap:]
+    real_block = gap + 16 + 3 * 16
+    limits = []
+    real_ok = EU._ElfUnpacker._gap_block_ok
+
+    def recording(self, offset, expected, budget=None):
+        try:
+            return real_ok(self, offset, expected, budget)
+        except LimitError:
+            limits.append(offset)
+            raise
+
+    monkeypatch.setattr(EU._ElfUnpacker, "_gap_block_ok", recording)
+    monkeypatch.setattr(EU, "_MIN_GAP_BUDGET", 0)  # the budget is then four blocks of *size*
+    unpacker = EU._ElfUnpacker(data, D.detect_upx(data), UnpackOptions(), Monitor())
+    assert unpacker._locate_gaps(gap, (size, other), []) == real_block
+    assert limits == [gap]  # the second size's first candidate hit the budget
+    assert any(f"gap data located at 0x{real_block:x}" in note for note in unpacker.msgs.notes)
+    # With room to spare the full search gives the same answer.
+    monkeypatch.undo()
+    unpacker = EU._ElfUnpacker(data, D.detect_upx(data), UnpackOptions(), Monitor())
+    assert unpacker._locate_gaps(gap, (size, other), []) == real_block
+
+
+def test_gap_search_polls_cancellation_before_every_trial_decode(monkeypatch):
+    data, gap, key = _planted_gap_headers(300)
+    decoded = []
+    real = EU.decompress
+    monkeypatch.setattr(EU, "decompress", lambda *a, **k: decoded.append(1) or real(*a, **k))
+    polls = []
+    unpacker = EU._ElfUnpacker(data, D.detect_upx(data), UnpackOptions(),
+                               Monitor(lambda: polls.append(1) or len(polls) > 3))
+    with pytest.raises(CancelledError):
+        unpacker._locate_gaps(gap, (struct.unpack("<I", key)[0],), [])
+    assert len(decoded) <= 4  # not the 256 trial decodes between polls of before
+
+
 @pytest.mark.skipif(not os.environ.get("UPX_UNPACKER_PERF"), reason="opt-in wall-clock benchmark")
 def test_trailer_padding_of_256_mib_is_skipped_quickly():
     packed = packed_elf(True, False, 8, 0).data

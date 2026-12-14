@@ -198,24 +198,30 @@ def _probe_pe_payload(
     if first in order:
         order.remove(first)  # type: ignore[arg-type]
         order.insert(0, first)  # type: ignore[arg-type]
-    tail = buf[start:]
+    # The stream is read in place: probing calls this for up to ~160 starts,
+    # and a copy of the rest of the file for each would dominate the time.
+    data = as_bytes(buf)
+    if not 0 <= start <= len(data):
+        return None
     for method in order:
         monitor.check()
         try:
             if method in NRV_METHODS:
                 variant, bits = NRV_METHODS[method]
                 out, _ = nrv_decompress_ex(
-                    tail, bound, variant, bits=bits, max_output=bound,
-                    should_cancel=monitor.should_cancel, exact=False,
+                    data, bound, variant, bits=bits, max_output=bound,
+                    should_cancel=monitor.should_cancel, exact=False, offset=start,
                 )
                 if payload_header_offset(out) is not None:
                     return out, method
                 continue
             if method == METHOD_LZMA:
-                out = lzma_decompress_upx(tail, bound, max_output=bound, exact=False, should_cancel=monitor.should_cancel)
+                out = lzma_decompress_upx(
+                    data, bound, max_output=bound, exact=False, should_cancel=monitor.should_cancel, offset=start
+                )
             else:
                 decoder = zlib.decompressobj(-15)
-                out = decoder.decompress(tail, bound)
+                out = decoder.decompress(memoryview(data)[start:], bound)
         except (ParseError, zlib.error):
             continue
         except MemoryError:  # pragma: no cover - depends on the host
@@ -366,11 +372,14 @@ def _parse_imports(
     ord_mask: int,
     msgs: Messages,
     out: Optional[List[Tuple[str, int, List[_ImportItem]]]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> List[Tuple[str, int, List[_ImportItem]]]:
     """Parse the compressed import table at image offset *offset* (relative to rvamin).
 
     Every completely parsed DLL is appended to *out* (when given) as soon as
     it is complete, so a caller still has them when a later entry is corrupt.
+    *should_cancel* is polled every 1024 entries (each thunk entry reads the
+    packed file through a section lookup).
     """
     data = image.data
     dlls: List[Tuple[str, int, List[_ImportItem]]] = out if out is not None else []
@@ -403,6 +412,8 @@ def _parse_imports(
             total += 1
             if total > _MAX_IMPORT_ENTRIES:
                 raise LimitError("too many imports in the import table")
+            if should_cancel is not None and not total & 0x3FF and should_cancel():
+                raise CancelledError("unpacking cancelled")
             if kind == 1:
                 end = data.find(b"\x00", pos + 1, pos + 2 + _MAX_NAME)
                 if end < 0:
@@ -575,8 +586,15 @@ def _rebuild_exports(
     packed_size: int,
     new_rva: int,
     should_cancel: Optional[Callable[[], bool]] = None,
+    room: Optional[int] = None,
 ) -> bytes:
-    """Parse the packed export directory and serialise it for *new_rva*."""
+    """Parse the packed export directory and serialise it for *new_rva*.
+
+    *room* (when given) is the number of image bytes available at *new_rva*;
+    the rebuilt directory is checked against it while the strings are read,
+    so a directory whose name pointers all repeat one long string cannot grow
+    a blob far larger than the image before it is rejected.
+    """
     end = packed_rva + packed_size
 
     def inside(rva: int, size: int) -> bool:
@@ -596,7 +614,26 @@ def _rebuild_exports(
         raise LimitError("export directory is too large")
     if not inside(addr_rva, 4 * nfuncs) or not inside(names_rva, 4 * nnames) or not inside(ords_rva, 2 * nnames):
         raise ParseError("export tables lie outside the export directory")
-    dll_name = _packed_cstring(pe, name_rva)
+    functionp = 40
+    namep = functionp + 4 * nfuncs
+    ordinalp = namep + 4 * nnames
+    enamep = ordinalp + 2 * nnames
+    cache: Dict[int, bytes] = {}
+
+    def cstring(rva: int) -> bytes:
+        nonlocal total
+        value = cache.get(rva)
+        if value is None:
+            value = cache[rva] = _packed_cstring(pe, rva)
+        total += len(value) + 1
+        if room is not None and total > room:
+            raise LimitError("rebuilt export directory does not fit in the unpacked image")
+        return value
+
+    total = enamep
+    if room is not None and total > room:
+        raise LimitError("rebuilt export directory does not fit in the unpacked image")
+    dll_name = cstring(name_rva)
     table = pe.read_rva(addr_rva, 4 * nfuncs)
     functions = [u32_at(table, 4 * i) for i in range(nfuncs)]
     name_ptrs = pe.read_rva(names_rva, 4 * nnames)
@@ -606,18 +643,13 @@ def _rebuild_exports(
         rva = u32_at(name_ptrs, 4 * i)
         if not inside(rva, 1):
             raise ParseError("export name lies outside the export directory")
-        names.append(_packed_cstring(pe, rva))
+        names.append(cstring(rva))
     forwarders: Dict[int, bytes] = {}
     for i, fp in enumerate(functions):
         poll(i)
         if packed_rva <= fp < end:
-            forwarders[i] = _packed_cstring(pe, fp)
+            forwarders[i] = cstring(fp)
     ordinals = pe.read_rva(ords_rva, 2 * nnames)
-    functionp = 40
-    namep = functionp + 4 * nfuncs
-    ordinalp = namep + 4 * nnames
-    enamep = ordinalp + 2 * nnames
-    total = enamep + len(dll_name) + 1 + sum(len(n) + 1 for n in names) + sum(len(f) + 1 for f in forwarders.values())
     if new_rva + total > 0xFFFFFFFF:
         raise ParseError("export directory RVA out of range")
     cursor = enamep + len(dll_name) + 1
@@ -1019,7 +1051,8 @@ class _PEUnpacker:
         packed_dir = self.pe.optional.directory(DIR_IMPORT)[0]
         dlls: List[Tuple[str, int, List[_ImportItem]]] = []
         try:
-            _parse_imports(image, cimports, self.pe, packed_dir, thunk, ord_mask, self.msgs, out=dlls)
+            _parse_imports(image, cimports, self.pe, packed_dir, thunk, ord_mask, self.msgs, out=dlls,
+                           should_cancel=self.monitor.should_cancel)
         except ParseError as exc:
             if not dlls:
                 self.msgs.issue(f"import table not rebuilt: {exc}")
@@ -1121,7 +1154,10 @@ class _PEUnpacker:
             self.msgs.issue("the export directory was not found in the packed file")
             return
         try:
-            blob = _rebuild_exports(self.pe, p_rva, p_size, o_rva, self.monitor.should_cancel)
+            room = len(image.data) - (o_rva - image.rvamin)
+            if o_rva < image.rvamin or room <= 0:
+                raise TruncatedError(f"RVA 0x{o_rva:x} lies outside the unpacked image")
+            blob = _rebuild_exports(self.pe, p_rva, p_size, o_rva, self.monitor.should_cancel, room)
             image.write(o_rva, blob)
         except ParseError as exc:
             self.msgs.issue(f"export directory not rebuilt: {exc}")

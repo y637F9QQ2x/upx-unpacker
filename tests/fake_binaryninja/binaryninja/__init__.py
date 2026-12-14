@@ -29,6 +29,7 @@ __all__ = [
     "TransformType",
     "core_ui_enabled",
     "execute_on_main_thread",
+    "is_main_thread",
     "log_debug",
     "log_error",
     "log_info",
@@ -100,6 +101,19 @@ def _set_ui_enabled(flag: bool) -> None:
 
 def execute_on_main_thread(func: Callable[[], Any]) -> None:
     func()
+
+
+_main_thread = False
+
+
+def is_main_thread() -> bool:
+    """Real API (binaryninja.mainthread): True on the UI thread; tests choose it."""
+    return _main_thread
+
+
+def _set_main_thread(flag: bool) -> None:
+    global _main_thread
+    _main_thread = bool(flag)
 
 
 def execute_on_main_thread_and_wait(func: Callable[[], Any]) -> None:
@@ -604,3 +618,4 @@ def _reset() -> None:
     BackgroundTaskThread.started = []
     interaction._reset()
     _set_ui_enabled(False)
+    _set_main_thread(False)

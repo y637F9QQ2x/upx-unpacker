@@ -150,7 +150,10 @@ A decode transform named **UPX** is registered:
 The transform runs synchronously on the calling thread (from the Transform
 menu, the UI thread) and cannot be cancelled. Input larger than *Maximum
 Input / Output Size* is refused with a log message; use *Unpack to File...*
-for large files. Failures are written to the log.
+for large files. On the UI thread the transform also gives up after 30
+seconds and logs a warning; *Unpack to File...* runs in the background with
+no time limit and can be cancelled. Called from Python on another thread (or
+headless), the transform has no time limit. Failures are written to the log.
 
 ### Settings
 

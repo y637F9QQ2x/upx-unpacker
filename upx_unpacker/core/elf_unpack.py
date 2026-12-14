@@ -81,6 +81,10 @@ _MAX_BLOCKSIZE = 64 * 1024 * 1024
 _MAX_DYNAMIC = 1 << 16
 #: Occurrences of each expected size examined when the gap data is searched for.
 _MAX_GAP_HITS = 4096
+#: Decompressed bytes all trial decodes of that search may produce together:
+#: this many of the largest expected blocks, and never less than the minimum.
+_GAP_BUDGET_BLOCKS = 4
+_MIN_GAP_BUDGET = 16 * 1024 * 1024
 
 
 def _up4(value: int) -> int:
@@ -133,6 +137,8 @@ class _Stream:
         self.methods: Dict[int, int] = {}
         self.filters: Dict[int, int] = {}
         self.unsupported_filters: Dict[int, int] = {}
+        #: Filter id -> failures after the first (which is reported as it happens).
+        self.failed_filters: Dict[int, int] = {}
         self.blocks = 0
         self.largest = 0
         self.produced = 0
@@ -182,7 +188,14 @@ class _Stream:
                     try:
                         data = unfilter(data, b.ftid, 0, b.cto8, should_cancel=self.monitor.should_cancel)
                     except FilterError as exc:
-                        self.msgs.issue(f"block at 0x{offset:x}: {exc}")
+                        # Report the first failure of each filter; later ones are
+                        # only counted (up to max_blocks of them would flood the
+                        # log, the report and the stored view state).
+                        if b.ftid in self.failed_filters:
+                            self.failed_filters[b.ftid] += 1
+                        else:
+                            self.failed_filters[b.ftid] = 0
+                            self.msgs.issue(f"block at 0x{offset:x}: {exc}")
                     else:
                         if account:
                             self.filters[b.ftid] = self.filters.get(b.ftid, 0) + 1
@@ -333,7 +346,13 @@ class _ElfUnpacker:
         return b, data, header, phdrs
 
     # -- gap extents --------------------------------------------------------
-    def _gap_block_ok(self, offset: int, expected: Tuple[int, ...]) -> bool:
+    def _gap_block_ok(self, offset: int, expected: Tuple[int, ...], budget: Optional[List[int]] = None) -> bool:
+        """True if a valid first gap block starts at *offset*.
+
+        *budget* (a one-item list, when given) holds the decompressed bytes the
+        caller still allows for trial decodes; each one is charged its full
+        ``sz_unc`` up front, and :class:`LimitError` is raised once it runs out.
+        """
         b = self.stream.header(offset)
         if b is None or b.sz_unc not in expected or not self.stream.plausible(b):
             return False
@@ -341,6 +360,10 @@ class _ElfUnpacker:
             return b.method == 0 and b.ftid == 0 and b.cto8 == 0
         if b.ftid or b.cto8:
             return False
+        if budget is not None:
+            if b.sz_unc > budget[0]:
+                raise LimitError("the search for the gap data exceeded its decompression budget")
+            budget[0] -= b.sz_unc
         try:
             decompress(self.stream.method_of(b), self.buf[b.data_offset : b.data_offset + b.sz_cpr], b.sz_unc,
                        max_output=self.opts.max_output, should_cancel=self.monitor.should_cancel)
@@ -364,19 +387,28 @@ class _ElfUnpacker:
                 return candidate
         # Recovery: search forward for the first gap block (the loader size can vary).
         # The real block follows the loader (a few KiB), so the search is capped.
+        # Every candidate header can make a trial decode of up to a block, so
+        # the decompressed bytes of all trial decodes share one budget.
         hits = []
-        for size in expected:
-            key = size.to_bytes(4, "big" if self.be else "little")
-            hit = self.buf.find(key, pos)
-            tries = 0
-            while hit >= 0 and tries < _MAX_GAP_HITS:
-                if not tries & 0xFF:
+        budget = [max(_GAP_BUDGET_BLOCKS * max(expected), _MIN_GAP_BUDGET)]
+        try:
+            for size in expected:
+                key = size.to_bytes(4, "big" if self.be else "little")
+                hit = self.buf.find(key, pos)
+                tries = 0
+                while hit >= 0 and tries < _MAX_GAP_HITS:
                     self.monitor.check()
-                tries += 1
-                if self._gap_block_ok(hit, expected):
-                    hits.append(hit)
-                    break
-                hit = self.buf.find(key, hit + 1)
+                    tries += 1
+                    if self._gap_block_ok(hit, expected, budget):
+                        hits.append(hit)
+                        break
+                    hit = self.buf.find(key, hit + 1)
+        except LimitError:
+            if not hits:
+                raise DecompressionError(
+                    "the compressed data between and after the segments was not found "
+                    "(the search gave up after too many candidate blocks failed to decode)"
+                ) from None
         if hits:
             hit = min(hits)
             self.msgs.note(f"gap data located at 0x{hit:x} by searching past the loader")
@@ -648,6 +680,9 @@ class _ElfUnpacker:
         self.checksums()
         for fid, count in sorted(self.stream.unsupported_filters.items()):
             self.msgs.issue(f"filter {filter_name(fid)} is not supported; branch targets in {count} block(s) were left filtered")
+        for fid, more in sorted(self.stream.failed_filters.items()):
+            if more:
+                self.msgs.issue(f"filter {filter_name(fid)} also failed in {more} more block(s); their branch targets were left filtered")
         methods = self.stream.methods
         method = max(methods, key=lambda m: (methods[m], -m)) if methods else 0
         filters = self.stream.filters

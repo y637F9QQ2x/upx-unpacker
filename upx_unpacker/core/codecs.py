@@ -31,7 +31,7 @@ try:
 except ImportError:  # pragma: no cover - depends on the Python build
     lzma = None  # type: ignore[assignment]
 
-from .errors import DecompressionError, LimitError, UnsupportedError
+from .errors import DecompressionError, LimitError, TruncatedError, UnsupportedError
 from .lzma_py import lzma1_decompress
 from .nrv import MAX_OUTPUT, nrv_decompress_ex
 from .reader import BytesLike, as_bytes
@@ -149,7 +149,7 @@ def lzma_properties(src: BytesLike) -> Tuple[int, int, int]:
 _PREFIX_CHUNK = 4096
 
 
-def _lzma_prefix(stream: bytes, limit: int, filters: list) -> bytes:
+def _lzma_prefix(stream: BytesLike, limit: int, filters: list) -> bytes:
     """Decode as much of a raw LZMA stream as possible (at most *limit* bytes).
 
     Used when the real end of the stream is unknown: whatever follows the
@@ -187,22 +187,27 @@ def lzma_decompress_upx(
     max_output: int = MAX_OUTPUT,
     exact: bool = True,
     should_cancel: Optional[Callable[[], bool]] = None,
+    offset: int = 0,
 ) -> bytes:
-    """Decode a UPX LZMA block (method 14).
+    """Decode a UPX LZMA block (method 14) that starts at *offset* of *src*.
 
     Layout: ``byte0 = ((lc + lp) << 3) | pb``, ``byte1 = (lp << 4) | lc``,
     followed by a raw LZMA1 range-coded stream.  The stream may or may not
     carry an end marker; decoding stops after *dst_size* bytes.  With
     ``exact=False`` *dst_size* is an upper bound and a shorter output (ended
     by the end marker or the input) is returned instead of an error.
+    A non-zero *offset* reads the stream in place instead of copying the rest
+    of *src*.
     """
     _check_size(dst_size, max_output)
     data = as_bytes(src)
-    lc, lp, pb = lzma_properties(data)
+    if not 0 <= offset <= len(data):
+        raise TruncatedError("LZMA block starts past the end of the data")
+    lc, lp, pb = lzma_properties(data[offset : offset + 3])
     if lc + lp > 4 or lzma is None:
         try:
             out = lzma1_decompress(
-                data, dst_size, lc, lp, pb, offset=2, should_cancel=should_cancel, partial=not exact
+                data, dst_size, lc, lp, pb, offset=offset + 2, should_cancel=should_cancel, partial=not exact
             )
         except MemoryError:
             raise LimitError("not enough memory for the LZMA decoder") from None
@@ -211,12 +216,13 @@ def lzma_decompress_upx(
         while dict_size < dst_size and dict_size < _MAX_LZMA_DICT:
             dict_size <<= 1
         filters = [{"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": dict_size}]
+        stream = memoryview(data)[offset + 2 :]  # no copy of the (possibly large) rest of the data
         try:
             if exact:
                 decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters)
-                out = decoder.decompress(data[2:], max_length=dst_size)
+                out = decoder.decompress(stream, max_length=dst_size)
             else:
-                out = _lzma_prefix(data[2:], dst_size, filters)
+                out = _lzma_prefix(stream, dst_size, filters)
         except lzma.LZMAError as exc:
             raise DecompressionError(f"corrupt LZMA stream: {exc}") from None
         except MemoryError:

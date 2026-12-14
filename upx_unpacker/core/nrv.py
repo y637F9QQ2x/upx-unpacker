@@ -144,8 +144,12 @@ def nrv_decompress_ex(
     should_cancel: CancelCallback = None,
     exact: bool = True,
     progress: ProgressCallback = None,
+    offset: int = 0,
 ) -> Tuple[bytes, int]:
     """Decompress and also report how many input bytes were consumed.
+
+    The stream starts at *offset* of *src* (read in place, without copying
+    the rest of *src*); the consumed count is relative to *offset*.
 
     With ``exact=True`` (the default) the stream must end with its end marker
     after producing exactly *dst_size* bytes.  With ``exact=False``
@@ -170,6 +174,8 @@ def nrv_decompress_ex(
 
     data = as_bytes(src)
     n = len(data)
+    if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= n:
+        raise TruncatedError("compressed stream starts past the end of the data")
     width = bits
     nbytes = bits >> 3
     far = FAR_THRESHOLD[variant]
@@ -179,7 +185,7 @@ def nrv_decompress_ex(
     # Bit-buffer state lives in closure cells; see the module docstring.
     bb = 0
     bc = 0
-    ip = 0
+    ip = offset
 
     def refill() -> None:
         nonlocal bb, bc, ip
@@ -322,4 +328,4 @@ def nrv_decompress_ex(
         raise DecompressionError(f"stream produced {len(out)} bytes, expected {dst_size}")
     if progress is not None:
         progress(len(out), dst_size)
-    return bytes(out), ip
+    return bytes(out), ip - offset

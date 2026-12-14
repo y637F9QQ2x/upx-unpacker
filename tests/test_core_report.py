@@ -32,6 +32,42 @@ def test_release_from_pe_and_elf():
     assert D.detect_upx(packed_pe(False, 8, 0x26).data).to_dict()["release"] == "4.2.4"
 
 
+def test_release_string_is_searched_in_cancellable_windows(monkeypatch):
+    # One regex call over a 256 MiB input holds the GIL for most of a second:
+    # the search runs in bounded windows that overlap by the longest match.
+    real = D._RE_ID
+    spans = []
+
+    class Recording:
+        def search(self, buf, pos=0, endpos=None):
+            end = len(buf) if endpos is None else endpos
+            spans.append(end - pos)
+            return real.search(buf, pos, end)
+
+    monkeypatch.setattr(D, "_RE_ID", Recording())
+    monkeypatch.setattr(D, "_ID_WINDOW", 64)
+    ident = b"$Id: UPX 10.05 $"
+    for where in range(40, 140):  # every alignment against the window boundaries at 64 and 128
+        data = b"\x00" * where + ident + b"\x00" * 200
+        spans.clear()
+        assert D.find_release(data) == "10.0.5", where
+        assert spans and max(spans) <= 64 + D._ID_MAX_LEN - 1
+    spans.clear()
+    assert D.find_release(b"\x00" * 300) == "" and len(spans) == 5  # windows at 0, 64, 128, 192 and 256
+    assert D.find_release(b"") == ""
+    polls = []
+    with pytest.raises(D.CancelledError):
+        D.find_release(b"\x00" * 300, should_cancel=lambda: polls.append(1) or len(polls) > 2)
+    assert len(polls) == 3
+    # detect_upx hands its cancel hook to the release search for PE and ELF input.
+    seen = []
+    monkeypatch.setattr(D, "find_release", lambda buf, ph=None, *, should_cancel=None: seen.append(should_cancel) or "")
+    hook = lambda: False  # noqa: E731
+    assert D.detect_upx(eb.pack_elf(elf_sample(True, False).data, 8).data, should_cancel=hook) is not None
+    assert D.detect_upx(packed_pe(False, 8, 0x26).data, should_cancel=hook) is not None
+    assert seen == [hook, hook]
+
+
 def test_unpack_support_reasons():
     info = D.detect_upx(packed_pe(False, 8, 0x26).data)
     assert info.unpack_support() == (True, "yes") and info.unpackable
@@ -123,6 +159,28 @@ def test_names_from_the_file_cannot_inject_markdown():
     assert "| Sections | a\\|b, .text |" in md
     assert R._md("a" * 250) == "a" * 200 + "..." and R._md("tab\there\x7f") == "tab\\x09here\\x7f"
     assert R._md("KERNEL32.dll") == "KERNEL32.dll" and R._md("back\\slash_*#") == "back\\\\slash\\_\\*\\#"
+
+
+def test_messages_title_and_path_are_inert_markdown():
+    # Issues and notes quote stored section names ({name!r}); the title holds
+    # the file name and the path sits in a table cell: none may render as Markdown.
+    packed = packed_pe(False, 8, 0x26).data
+    result = unpack(packed)
+    result.add_issue("section '<b>x' lies outside the payload; skipped")
+    result.add_note("stored section '[a](http://x)`' overlaps the previous section")
+    long_note = "n" * 1000
+    result.add_note(long_note)
+    md = R.unpack_markdown(result, "C:/out/a`b|c.exe", name="**bold**<i>.exe")
+    lines = md.split("\n")
+    assert lines[0] == "# UPX unpack result: \\*\\*bold\\*\\*\\<i\\>.exe"
+    assert "- section '\\<b\\>x' lies outside the payload; skipped" in lines
+    assert "- stored section '\\[a\\](http://x)\\`' overlaps the previous section" in lines
+    assert f"- {long_note}" in lines  # escaped, never shortened
+    assert "| Written to | C:/out/a\\`b\\|c.exe |" in lines
+    plain = R.unpack_markdown(result, "C:\\out\\a.exe")
+    assert "| Written to | `C:\\out\\a.exe` |" in plain  # an ordinary path keeps its code span
+    detection = R.detection_markdown(result.info, "x_<script>.exe")
+    assert detection.startswith("# UPX detection: x\\_\\<script\\>.exe\n")
 
 
 def test_results_helpers():
