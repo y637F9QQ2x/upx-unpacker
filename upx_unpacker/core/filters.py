@@ -6,10 +6,10 @@ often and compress better.  Unpacking has to convert them back exactly the
 way ``upx -d`` does, otherwise every converted branch keeps a wrong target.
 
 Every filter is identified by the one-byte id stored in the PackHeader (PE)
-or in each ``b_info`` block header (ELF).  The unfilter routines below follow
-the UPX format semantics bit for bit, including their scan order, the
-position after which a converted instruction resumes the scan and the buffer
-size limits:
+or in each ``b_info`` block header (ELF).  The unfilter routines below were
+written from the filter definitions in the UPX source code and aim to
+reproduce them exactly, including their scan order, the position after which
+a converted instruction resumes the scan and the buffer size limits:
 
 ``ct32`` 0x11-0x19
     Every ``E8`` (0x11/0x14/0x17), ``E9`` (0x12/0x15/0x18) or both

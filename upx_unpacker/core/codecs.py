@@ -1,6 +1,7 @@
 """Compression-method dispatch for UPX ``method`` / ``b_method`` values.
 
-Method numbers follow the public UPX container format:
+Method numbers are the values UPX stores in its headers, as defined in the UPX
+source code:
 
 ====  ===============  =========================================
  2-4  NRV2B            32-bit LE, 8-bit, 16-bit LE bit buffers
