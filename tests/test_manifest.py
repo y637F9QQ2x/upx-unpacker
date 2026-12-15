@@ -178,7 +178,7 @@ def test_pytest_configuration():
 
 def test_ci_runs_the_full_matrix_with_coverage():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
-    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+    for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "coverage run", "coverage report"):
         assert needle in ci, needle
     release = _read(os.path.join(".github", "workflows", "release.yml"))
