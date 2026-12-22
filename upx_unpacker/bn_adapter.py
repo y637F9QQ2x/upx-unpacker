@@ -19,12 +19,13 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import binaryninja
 
-from .core.detect import UPX_MAGIC, UPXInfo, detect_upx
+from .core.detect import EVIDENCE_MAGIC_CAPPED, EVIDENCE_PROBES_CAPPED, UPX_MAGIC, UPXInfo, detect_upx
 from .core.elf import PAGE_MASK as ELF_PAGE_MASK
 from .core.elf import link_base as elf_link_base
 from .core.elf import parse_elf_header
 from .core.errors import CancelledError, DecompressionError, LimitError, NotPackedError, ParseError, TruncatedError
 from .core.filters import filter_name
+from .core.report import describe_evidence
 from .core.unpack import UnpackOptions, UnpackResult, unpack
 
 PLUGIN_KEY = "upx_unpacker"
@@ -271,7 +272,16 @@ def detect_view(
     bv: Any, options: Optional[UnpackOptions] = None, should_cancel: Optional[Callable[[], bool]] = None
 ) -> Optional[UPXInfo]:
     opts = options or get_options()
-    return detect_upx(read_file_bytes(bv, opts.max_output), should_cancel=should_cancel)
+    return _warn_caps(detect_upx(read_file_bytes(bv, opts.max_output), should_cancel=should_cancel))
+
+
+def _warn_caps(info: Optional[UPXInfo]) -> Optional[UPXInfo]:
+    """Log a warning for each detection cap that stopped a scan early (also listed in the report)."""
+    if info is not None:
+        for token in (EVIDENCE_MAGIC_CAPPED, EVIDENCE_PROBES_CAPPED):
+            if token in info.evidence:
+                log_warn(f"detection: {describe_evidence(token)}")
+    return info
 
 
 def unpack_view(
@@ -282,7 +292,7 @@ def unpack_view(
 ) -> UnpackResult:
     opts = options or get_options()
     data = read_file_bytes(bv, opts.max_output)
-    info = detect_upx(data, should_cancel=should_cancel)
+    info = _warn_caps(detect_upx(data, should_cancel=should_cancel))
     if info is None:
         raise NotPackedError("no UPX structures were found in this file")
     return unpack(data, opts, info=info, should_cancel=should_cancel, progress=progress)

@@ -184,3 +184,152 @@ def test_generic_blob_with_packheader():
     assert info is not None and not info.is_pe and not info.is_elf
     assert info.format_name == "macho/i386" and info.method_name == "LZMA" and not info.unpackable
     assert info.container == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# UPX-packed files embedded in another file
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("outer64,inner64", [(True, False), (False, True), (False, False), (True, True)])
+def test_pe_with_packed_pe_in_its_overlay_is_reported_as_embedded(outer64, inner64):
+    from upx_unpacker.core.unpack import unpack
+
+    outer = pe_sample(outer64).data
+    inner = packed_pe(inner64, 8, 0x26)
+    info = D.detect_upx(outer + inner.data)
+    assert info is not None and info.is_pe and info.embedded
+    assert info.packheader.offset == len(outer) + inner.packheader_offset
+    assert info.embedded_offset == info.packheader.offset
+    assert D.EVIDENCE_EMBEDDED in info.evidence and "packheader-magic" in info.evidence
+    assert info.confidence == 20 and not info.unpackable
+    ok, reason = info.unpack_support()
+    assert not ok and f"0x{info.packheader.offset:x}" in reason and "embedded" in reason
+    with pytest.raises(UnsupportedError, match="embedded"):
+        unpack(outer + inner.data, info=info)
+    with pytest.raises(UnsupportedError, match="embedded"):
+        unpack(outer + inner.data)
+
+
+def test_pe_with_packheader_of_the_other_bitness_inside_its_image_is_embedded():
+    outer = bytearray(pe_sample(True).data)
+    header = pb.packheader(13, 9, 8, 8, 1, 2, 0x1000, 0x800, 0x2000, 0x26, 1)  # win32/pe in a PE32+ file
+    at = 0x600
+    outer[at : at + len(header)] = header
+    info = D.detect_upx(bytes(outer))
+    assert info is not None and info.embedded and info.packheader.offset == at and info.confidence == 20
+
+
+def test_packed_pe_with_a_packed_pe_appended_keeps_its_own_header():
+    own = packed_pe(False, 8, 0x26)
+    info = D.detect_upx(own.data + packed_pe(True, 8, 0x26).data)
+    assert info is not None and not info.embedded and info.embedded_offset is None
+    assert info.packheader.offset == own.packheader_offset and info.confidence == 100
+    assert D.EVIDENCE_EMBEDDED not in info.evidence and info.unpackable
+
+
+@pytest.mark.parametrize("is64", [False, True])
+def test_intact_packed_files_are_not_embedded(is64):
+    for data in (packed_pe(is64, 8, 0x26).data, packed_elf(is64, False, 8, 0x49).data):
+        info = D.detect_upx(data)
+        assert info is not None and not info.embedded and info.unpack_support() == (True, "yes")
+
+
+@pytest.mark.parametrize("outer64,where", [(False, "end"), (False, "middle"), (True, "end")])
+def test_elf_with_packed_elf_of_another_class_is_reported_as_embedded(outer64, where):
+    from upx_unpacker.core.unpack import unpack
+
+    outer = elf_sample(outer64, False).data
+    inner = packed_elf(not outer64, False, 8, 0x49)
+    if where == "end":
+        blob, base = outer + inner.data, len(outer)
+    else:
+        base = len(outer) // 2
+        blob = outer[:base] + inner.data + outer[base:]
+    info = D.detect_upx(blob)
+    assert info is not None and info.is_elf and info.embedded
+    assert info.l_info_offset == base + inner.l_info_offset == info.embedded_offset
+    assert "first-block-is-foreign-elf-header" in info.evidence and D.EVIDENCE_EMBEDDED in info.evidence
+    assert info.confidence <= 20 and not info.unpackable
+    ok, reason = info.unpack_support()
+    assert not ok and f"0x{info.l_info_offset:x}" in reason
+    with pytest.raises(UnsupportedError, match="embedded"):
+        unpack(blob, info=info)
+
+
+def test_elf_with_packed_elf_of_other_byte_order_is_embedded():
+    outer = elf_sample(True, False).data
+    inner = packed_elf(True, True, 8, 0x49)
+    info = D.detect_upx(outer + inner.data)
+    # The outer header is little endian, so the big-endian chain is found only if its
+    # fields still parse; whatever is reported must never claim the file can be unpacked.
+    assert info is None or not info.unpackable
+
+
+def test_probe_first_block_results():
+    header = D.parse_elf_header(elf_sample(True, False).data)
+
+    def block(payload):
+        raw = struct.pack("<II", len(payload), len(payload)) + bytes((0, 0, 0, 0)) + payload
+        return raw, D.parse_b_info(raw, 0)
+
+    own = b"\x7fELF" + bytes((2, 1)) + bytes(10)
+    foreign = b"\x7fELF" + bytes((1, 1)) + bytes(10)
+    invalid = b"\x7fELF" + bytes((3, 1)) + bytes(10)
+    for payload, expected in ((own, D._PROBE_ELF), (foreign, D._PROBE_FOREIGN_ELF), (invalid, D._PROBE_FAILED)):
+        raw, b = block(payload)
+        assert D._probe_first_block(raw, b, 0, header) == expected
+    raw, b = block(foreign)
+    assert D._probe_first_block(raw, b, 0, None) == D._PROBE_ELF  # no outer header: nothing to compare
+
+
+def test_embedded_offset_without_structures():
+    info = D.UPXInfo(version=0, method=0, is_pe=False, is_elf=False, l_info_offset=None, evidence=(D.EVIDENCE_EMBEDDED,))
+    assert info.embedded and info.embedded_offset is None
+    ok, reason = info.unpack_support()
+    assert not ok and "embedded" in reason and "0x" not in reason
+
+
+# ---------------------------------------------------------------------------
+# Scan caps are reported, never silent
+# ---------------------------------------------------------------------------
+
+
+def test_find_all_reports_the_cap():
+    hits, capped = D._find_all(b"UPX!" * D._MAX_MAGIC_HITS, b"UPX!")
+    assert len(hits) == D._MAX_MAGIC_HITS and not capped
+    hits, capped = D._find_all(b"UPX!" * (D._MAX_MAGIC_HITS + 1), b"UPX!")
+    assert len(hits) == D._MAX_MAGIC_HITS and capped
+
+
+def test_magic_cap_is_reported_for_pe_elf_and_raw_input():
+    noise = b"UPX!" * (D._MAX_MAGIC_HITS + 10)
+    pe_info = D.detect_upx(packed_pe(False, 8, 0x26).data + noise)
+    assert pe_info is not None and D.EVIDENCE_MAGIC_CAPPED in pe_info.evidence and pe_info.confidence == 100
+    elf_info = D.detect_upx(packed_elf(True, False, 8, 0x49).data + noise)
+    assert elf_info is not None and D.EVIDENCE_MAGIC_CAPPED in elf_info.evidence
+    raw = pb.packheader(13, 29, 14, 8, 1, 2, 300, 200, 500, 0, 0) + noise
+    raw_info = D.detect_upx(raw)
+    assert raw_info is not None and raw_info.evidence == ("packheader-magic", D.EVIDENCE_MAGIC_CAPPED)
+    for data in (packed_pe(False, 8, 0x26).data, packed_elf(True, False, 8, 0x49).data):
+        assert D.EVIDENCE_MAGIC_CAPPED not in D.detect_upx(data).evidence
+
+
+def test_packheader_cap_is_reported(monkeypatch):
+    monkeypatch.setattr(D, "_MAX_MAGIC_HITS", 2)
+    good = pb.packheader(13, 9, 8, 8, 1, 2, 0x100, 0x80, 0x200, 0, 0)
+    found, capped = D._scan_packheaders(good * 3)
+    assert len(found) == 2 and capped
+    assert len(D.find_packheaders(good * 3)) == 2
+    found, capped = D._scan_packheaders(good)
+    assert len(found) == 1 and not capped
+
+
+def test_elf_without_chain_reports_the_magic_cap():
+    packed = bytearray(packed_elf(True, False, 8, 0).data)
+    p_off = D.find_trailer_packheader(bytes(packed))[1]
+    packed[p_off - 12 : p_off + 24] = bytes(36)
+    noise = (b"UPX!" + bytes(4)) * (D._MAX_MAGIC_HITS + 10)
+    blob = bytes(packed[:64]) + noise + bytes(packed[64:])
+    info = D.detect_upx(blob)
+    assert info is not None and "no-block-chain" in info.evidence and D.EVIDENCE_MAGIC_CAPPED in info.evidence

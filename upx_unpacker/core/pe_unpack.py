@@ -1390,6 +1390,8 @@ def unpack_pe(
     monitor: Optional[Monitor] = None,
 ) -> UnpackResult:
     """Unpack a UPX-packed PE file described by *info* (see the module docstring)."""
+    if info.embedded:
+        raise UnsupportedError(info.unpack_support()[1])
     if info.format == FORMAT_ARM_PE:
         raise UnsupportedError("Windows CE (arm/pe) files are not supported")
     return _PEUnpacker(as_bytes(buf), info, opts or UnpackOptions(), monitor or Monitor()).run()

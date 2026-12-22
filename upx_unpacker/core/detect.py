@@ -46,6 +46,9 @@ from .reader import BytesLike, as_bytes, check_range, u16_at, u32_at
 
 __all__ = [
     "BInfo",
+    "EVIDENCE_EMBEDDED",
+    "EVIDENCE_MAGIC_CAPPED",
+    "EVIDENCE_PROBES_CAPPED",
     "FORMAT_ARM_PE",
     "FORMAT_NAMES",
     "LInfo",
@@ -101,6 +104,16 @@ UNIX_FORMATS = frozenset({10, 12, 14, 20, 22, 23, 24, 25, 26, 30, 39, 42, 45, 13
 _DOS_FORMATS = frozenset({1, 2, 3, 7})
 
 _MAX_MAGIC_HITS = 1024
+#: Evidence token: the UPX structures belong to a UPX-packed file embedded in this one.
+EVIDENCE_EMBEDDED = "embedded-file"
+#: Evidence token: the ``UPX!`` scan stopped at ``_MAX_MAGIC_HITS`` markers or PackHeader candidates.
+EVIDENCE_MAGIC_CAPPED = "magic-scan-capped"
+#: Evidence token: more ELF block chains than ``_MAX_PROBES`` were found; later ones were not probed.
+EVIDENCE_PROBES_CAPPED = "probe-limit-reached"
+#: Confidence reported for UPX structures that belong to an embedded file.
+_EMBEDDED_CONFIDENCE = 20
+#: Formats whose code is 64-bit (``win64/pe``, ``win64/arm64``, ``win64/arm64ec``).
+_PE64_FORMATS = frozenset({36, 43, 44})
 _MAX_PLAUSIBLE_LEN = 1 << 30
 _ELF_SCAN_LIMIT = 256 * 1024
 _PE_SCAN_LIMIT = 8192
@@ -236,8 +249,26 @@ class UPXInfo:
         """True when enough structure was found to attempt decompression."""
         return self.unpack_support()[0]
 
+    @property
+    def embedded(self) -> bool:
+        """True when the UPX structures belong to a UPX-packed file embedded in this one."""
+        return EVIDENCE_EMBEDDED in self.evidence
+
+    @property
+    def embedded_offset(self) -> Optional[int]:
+        """File offset of the embedded file's UPX structure (PackHeader or ``l_info``), if :attr:`embedded`."""
+        if not self.embedded:
+            return None
+        if self.l_info_offset is not None:
+            return self.l_info_offset
+        return self.packheader.offset if self.packheader is not None else None
+
     def unpack_support(self) -> Tuple[bool, str]:
         """Return ``(can_unpack, reason)``; *reason* explains a ``False``."""
+        if self.embedded:
+            where = self.embedded_offset
+            at = f" at 0x{where:x}" if where is not None else ""
+            return False, f"the UPX data{at} belongs to a UPX-packed file embedded in this file, not to this file"
         if not (self.is_pe or self.is_elf):
             return False, f"format {self.format_name} is not supported (PE and ELF only)"
         if self.format == FORMAT_ARM_PE:
@@ -370,14 +401,17 @@ def parse_b_info(data: BytesLike, offset: int, big_endian: bool = False) -> BInf
     )
 
 
-def _find_all(buf: bytes, needle: bytes, start: int = 0, end: Optional[int] = None) -> List[int]:
+def _find_all(buf: bytes, needle: bytes, start: int = 0, end: Optional[int] = None) -> Tuple[List[int], bool]:
+    """Offsets of *needle* (at most ``_MAX_MAGIC_HITS``) and whether more were left unexamined."""
     hits: List[int] = []
     stop = len(buf) if end is None else min(end, len(buf))
     pos = buf.find(needle, start, stop)
-    while pos >= 0 and len(hits) < _MAX_MAGIC_HITS:
+    while pos >= 0:
+        if len(hits) >= _MAX_MAGIC_HITS:
+            return hits, True
         hits.append(pos)
         pos = buf.find(needle, pos + 1, stop)
-    return hits
+    return hits, False
 
 
 def find_packheaders(
@@ -387,12 +421,23 @@ def find_packheaders(
 
     With ``require_magic=False`` every position is tried and only headers
     passing the strict checks (valid checksum, sane version/level/sizes) are
-    returned.
+    returned.  At most ``_MAX_MAGIC_HITS`` markers and headers are examined.
     """
+    return _scan_packheaders(data, start, end, require_magic=require_magic)[0]
+
+
+def _scan_packheaders(
+    data: BytesLike, start: int = 0, end: Optional[int] = None, *, require_magic: bool = True
+) -> Tuple[List[PackHeader], bool]:
+    """:func:`find_packheaders` plus a flag that is True when a cap stopped the scan early."""
     buf = as_bytes(data)
     stop = len(buf) if end is None else min(end, len(buf))
     found: List[PackHeader] = []
-    positions = _find_all(buf, UPX_MAGIC, max(0, start), stop) if require_magic else range(max(0, start), stop)
+    capped = False
+    if require_magic:
+        positions, capped = _find_all(buf, UPX_MAGIC, max(0, start), stop)
+    else:
+        positions = range(max(0, start), stop)
     for pos in positions:
         if not require_magic:
             if pos + PACKHEADER_SIZE > len(buf) or not 10 <= buf[pos + 4] <= 20:
@@ -406,8 +451,9 @@ def find_packheaders(
         if _plausible_packheader(ph, strict=not require_magic):
             found.append(ph)
             if len(found) >= _MAX_MAGIC_HITS:
+                capped = True
                 break
-    return found
+    return found, capped
 
 
 def find_trailer_packheader(data: BytesLike, big_endian: bool = False) -> Optional[Tuple[PackHeader, int]]:
@@ -478,14 +524,26 @@ def _pe_detect(buf: bytes) -> Optional[UPXInfo]:
         raw_ptrs = [s.raw_pointer for s in secs if s.raw_size]
         anchor = secs[1].raw_pointer if len(secs) >= 2 and secs[1].raw_size else (min(raw_ptrs) if raw_ptrs else 0)
 
-    headers = [ph for ph in find_packheaders(buf, 0, None) if ph.format in PE_FORMATS]
+    def embedded(header: PackHeader) -> bool:
+        # A PackHeader of another file: this image has no UPX names or layout, and
+        # the header lies in the overlay or was written for the other bitness.
+        if pe is None or upx_names or layout:
+            return False
+        return header.offset >= pe.overlay_offset or (header.format in _PE64_FORMATS) != pe.is64
+
+    scanned, capped = _scan_packheaders(buf, 0, None)
+    headers = [ph for ph in scanned if ph.format in PE_FORMATS]
     if headers:
-        # Prefer valid checksums, then the header closest to (and before) the anchor.
-        headers.sort(key=lambda ph: (not ph.checksum_ok, abs(anchor - ph.data_offset)))
+        # Prefer this file's own headers, then valid checksums, then the header
+        # closest to (and before) the anchor.
+        headers.sort(key=lambda ph: (embedded(ph), not ph.checksum_ok, abs(anchor - ph.data_offset)))
         ph = headers[0]
         evidence.append("packheader-magic")
         evidence.append("packheader-checksum-ok" if ph.checksum_ok else "packheader-checksum-mismatch")
         confidence = 100 if ph.checksum_ok else 80
+        if embedded(ph):
+            evidence.append(EVIDENCE_EMBEDDED)
+            confidence = _EMBEDDED_CONFIDENCE
     else:
         ph = None
         lo = max(0, anchor - 512) if anchor else 0
@@ -511,6 +569,8 @@ def _pe_detect(buf: bytes) -> Optional[UPXInfo]:
             return None
     if ph is not None and (upx_names or layout):
         confidence = min(100, confidence + 5)
+    if capped:
+        evidence.append(EVIDENCE_MAGIC_CAPPED)
     return UPXInfo(
         version=ph.version if ph else 0,
         method=ph.method if ph else 0,
@@ -537,24 +597,31 @@ def _plausible_first_block(b: BInfo, file_size: int, limit: int) -> bool:
     return b.data_offset + b.sz_cpr <= file_size
 
 
+#: Results of :func:`_probe_first_block`.
+_PROBE_FAILED = 0
+_PROBE_ELF = 1
+#: The block is an ELF header of another class or byte order: the chain belongs to an embedded file.
+_PROBE_FOREIGN_ELF = 2
+
+
 def _probe_first_block(
     buf: bytes, b: BInfo, method: int, header: Optional[ElfHeader], should_cancel: _CancelCallback = None
-) -> bool:
-    """Decompress a small first block and check that it is an ELF header."""
+) -> int:
+    """Decompress a small first block and check that it is an ELF header of this file's class."""
     if b.sz_unc > _PROBE_HEADER_LIMIT:
-        return False
+        return _PROBE_FAILED
     raw = buf[b.data_offset : b.data_offset + b.sz_cpr]
     try:
         out = raw if b.is_stored else decompress(
             method, raw, b.sz_unc, max_output=_PROBE_HEADER_LIMIT, should_cancel=should_cancel
         )
     except ParseError:
-        return False
+        return _PROBE_FAILED
     if out[:4] != ELF_MAGIC or len(out) < 16:
-        return False
+        return _PROBE_FAILED
     if header is not None and (out[4] != (2 if header.is64 else 1) or out[5] != (2 if header.big_endian else 1)):
-        return False
-    return True
+        return _PROBE_FOREIGN_ELF if out[4] in (1, 2) and out[5] in (1, 2) else _PROBE_FAILED
+    return _PROBE_ELF
 
 
 def _cancel(should_cancel: _CancelCallback) -> None:
@@ -573,9 +640,10 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
     ph = trailer[0] if trailer else None
     chains: List[Tuple[int, LInfo, PInfo, BInfo, List[str]]] = []
     probes = 0
+    unprobed = 0
 
     def consider(l_off: int, origin: str) -> None:
-        nonlocal probes
+        nonlocal probes, unprobed
         _cancel(should_cancel)
         try:
             linfo = parse_l_info(buf, l_off, be)
@@ -601,21 +669,27 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
             notes.append("l_info-checksum-ok")
         # Real files have one or two candidates (the trailer-offset chain comes
         # first); after _MAX_PROBES decompressions the rest count as unprobed.
-        probed = False
+        probe = _PROBE_FAILED
         if probes < _MAX_PROBES:
             probes += 1
-            probed = _probe_first_block(buf, binfo, method, header, should_cancel)
-        if probed:
+            probe = _probe_first_block(buf, binfo, method, header, should_cancel)
+        else:
+            unprobed += 1
+        if probe == _PROBE_ELF:
             score += 35
             notes.append("first-block-is-elf-header")
         elif not linfo.magic_ok or not p_ok:
             return
+        elif probe == _PROBE_FOREIGN_ELF:
+            notes.extend(("first-block-is-foreign-elf-header", EVIDENCE_EMBEDDED))
+            score = min(score, _EMBEDDED_CONFIDENCE)
         chains.append((score, linfo, pinfo, binfo, notes))
 
     if trailer:
         evidence.append("trailer-packheader" + ("" if trailer[0].magic_ok else "-magic-wiped"))
         consider(trailer[1] - L_INFO_SIZE, "trailer-offset")
-    for pos in _find_all(buf, UPX_MAGIC):
+    magic_hits, magic_capped = _find_all(buf, UPX_MAGIC)
+    for pos in magic_hits:
         if pos >= 4 and (ph is None or pos != ph.offset):
             consider(pos - 4, "l_info-magic-scan")
     if not chains:
@@ -628,6 +702,7 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
                 consider(l_off, "structure-scan")
                 if chains:
                     break
+    caps = ([EVIDENCE_MAGIC_CAPPED] if magic_capped else []) + ([EVIDENCE_PROBES_CAPPED] if unprobed else [])
     if not chains:
         if ph is None:
             return None
@@ -642,13 +717,16 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
             magic_intact=ph.magic_ok,
             big_endian=be,
             confidence=50 if ph.checksum_ok else 30,
-            evidence=tuple(evidence + ["no-block-chain"]),
+            evidence=tuple(evidence + ["no-block-chain"] + caps),
         )
     chains.sort(key=lambda item: (-item[0], item[1].offset))
     score, linfo, pinfo, binfo, notes = chains[0]
     evidence.extend(notes)
+    evidence.extend(caps)
     if ph is not None:
         score += 10 if ph.checksum_ok else 0
+    if EVIDENCE_EMBEDDED in notes:
+        score = min(score, _EMBEDDED_CONFIDENCE)
     method = binfo.method if binfo.method else (ph.method if ph else 0)
     version = ph.version if ph else linfo.version
     fmt = ph.format if ph else linfo.format
@@ -735,11 +813,12 @@ def detect_upx(data: BytesLike, *, should_cancel: _CancelCallback = None) -> Opt
             return _with_release(_elf_detect(buf, should_cancel), buf, should_cancel)
     except ParseError:  # pragma: no cover - defensive, parsers are guarded above
         return None
-    headers = find_packheaders(buf)
+    headers, capped = _scan_packheaders(buf)
     headers.sort(key=lambda ph: (not ph.checksum_ok, ph.offset))
     if not headers:
         return None
     ph = headers[0]
+    evidence = ("packheader-magic", EVIDENCE_MAGIC_CAPPED) if capped else ("packheader-magic",)
     return _with_release(
         UPXInfo(
             version=ph.version,
@@ -752,7 +831,7 @@ def detect_upx(data: BytesLike, *, should_cancel: _CancelCallback = None) -> Opt
             magic_intact=True,
             big_endian=ph.big_endian,
             confidence=60 if ph.checksum_ok else 40,
-            evidence=("packheader-magic",),
+            evidence=evidence,
         ),
         buf,
     )

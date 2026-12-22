@@ -21,8 +21,11 @@ __all__ = [
 ]
 
 CONFIDENCE_LEGEND = (
-    "Confidence: 100% = intact PackHeader with a valid checksum; 70-95% = UPX structures found "
-    "with wiped or damaged magic values; below 50% = only the section layout or names look like UPX."
+    "Confidence: 100% = intact PackHeader with a valid checksum, or an ELF block chain whose first "
+    "block decompresses to an ELF header; 70-95% = UPX structures found, but magic values are wiped "
+    "or damaged, or the first ELF block could not be confirmed as an ELF header; 50% or less = only "
+    "part of the UPX structures, or only the section layout or names, look like UPX, or the UPX data "
+    "belongs to a UPX-packed file embedded in this one."
 )
 
 _EVIDENCE: Mapping[str, str] = MappingProxyType({
@@ -40,7 +43,22 @@ _EVIDENCE: Mapping[str, str] = MappingProxyType({
     "l_info-magic": "loader info carries the UPX! magic",
     "l_info-checksum-ok": "loader checksum is valid",
     "first-block-is-elf-header": "first compressed block decompresses to an ELF header",
+    "first-block-is-foreign-elf-header": (
+        "first compressed block decompresses to an ELF header of another class or byte order than this file"
+    ),
     "no-block-chain": "no compressed block chain was found",
+    "embedded-file": (
+        "the UPX data belongs to a UPX-packed file embedded in this one (for example appended as an overlay), "
+        "not to this file"
+    ),
+    "magic-scan-capped": (
+        "at least 1024 UPX! markers or PackHeader candidates; the scan stopped after the first 1024, "
+        "so a later UPX structure may have been missed"
+    ),
+    "probe-limit-reached": (
+        "more than 64 candidate block chains; the later ones were not confirmed by decompressing their first "
+        "block, and those without the UPX! magic or a plausible p_info were skipped"
+    ),
 })
 
 #: Characters that Markdown would interpret, backslash-escaped in names taken from the file.

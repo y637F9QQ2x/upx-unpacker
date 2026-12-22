@@ -713,5 +713,7 @@ def unpack_elf(
     monitor: Optional[Monitor] = None,
 ) -> UnpackResult:
     """Unpack a UPX-packed ELF file described by *info* (see the module docstring)."""
+    if info.embedded:
+        raise UnsupportedError(info.unpack_support()[1])
     return _ElfUnpacker(buf, info, opts or UnpackOptions(), monitor or Monitor()).run()
 

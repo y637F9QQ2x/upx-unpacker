@@ -461,3 +461,28 @@ def test_fuzz_elf_parser_and_rebuild(small_elf_pair):
                    file_size=rng.choice((None, len(built.data), rng.randrange(1, 1 << 16))), max_size=1 << 20)
         if out is not None:
             elf.parse_elf_header(out)
+
+
+@pytest.fixture(scope="module")
+def embedded_samples():
+    small_pe = pb.build_pe([(".text", code_bytes(7, 400), pb.CODE)], 0, is64=True)
+    inner_pe = pb.pack_pe(
+        pb.build_pe([(".text", code_bytes(8, 500), pb.CODE)], 0, imports=[("KERNEL32.dll", ["Sleep"])]).data, 2, 0x26
+    )
+    small_elf = eb.build_elf([(code_bytes(9, 300), eb.PF_R | eb.PF_X)], 0, is64=False)
+    inner_elf = eb.pack_elf(eb.build_elf([(code_bytes(10, 400), eb.PF_R | eb.PF_X)], 0).data, 2, blocksize=0x200)
+    return (small_pe.data + inner_pe.data, len(small_pe.data)), (small_elf.data + inner_elf.data, len(small_elf.data))
+
+
+def test_fuzz_embedded_detection(embedded_samples):
+    rng = random.Random(42)
+    for index in range(ITERATIONS):
+        blob, boundary = embedded_samples[index % 2]
+        data = mutate(rng, blob, focus=(boundary, boundary + 256))
+        info = detect.detect_upx(data)
+        assert info is None or isinstance(info, detect.UPXInfo)
+        if info is not None and info.embedded:
+            assert not info.unpackable and info.confidence <= 20
+            assert info.embedded_offset is not None
+            with pytest.raises(ParseError):
+                unpack.unpack(data, SMALL, info=info)

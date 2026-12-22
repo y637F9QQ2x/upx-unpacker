@@ -114,8 +114,10 @@ palette:
 | Plugins > UPX Unpacker > `Clear Annotations` | Removes every comment, label, tag and metadata entry that UPX Unpacker added, in one undo step. Offered only after the plugin stored something in the view. | Yes |
 
 The unpack and mark commands are offered only for files that look UPX packed:
-the file contains `UPX!` or `UPX0`/`UPX1`, or *Detect UPX* found UPX structures
-in it (useful for files whose markers were wiped).
+`UPX!` appears within 64 KiB of the start or end of the file, `UPX0` or `UPX1`
+(case-sensitive) appears within its first 4 KiB, or *Detect UPX* found UPX
+structures in it (useful for files whose markers were wiped or whose sections
+were renamed).
 
 Detection and unpacking run in a cancellable background task that reports how
 many MiB have been decompressed; Clear Annotations and the Transform run
@@ -189,6 +191,13 @@ print(hex(result.oep_address), result.complete, result.issues, result.notes)
   unpacked. Other UPX formats (Windows CE `arm/pe`, Mach-O, DOS, Linux kernel
   images, ...) are detected and reported as not supported.
 - The CL1B, ZSTD and BZIP2 methods are not supported.
+- A UPX-packed file embedded in another file is reported as embedded, with
+  its offset, and is not unpacked: carve it out and open it on its own. This
+  is recognised for a PE file whose PackHeader lies in the overlay or was
+  written for the other bitness (and that has no UPX section names or
+  layout itself), and for an ELF file whose block chain decompresses to an
+  ELF header of another class or byte order. An embedded file that matches
+  the outer file in these respects is still reported as the file itself.
 - Android shared libraries packed with `--android-shlib`, and shared
   libraries packed by UPX 3.9x (whose first block is not the ELF header), are
   rejected with a clear error.

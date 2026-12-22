@@ -484,3 +484,27 @@ def test_on_ui_thread_detection(monkeypatch):
 def test_transform_unavailable(monkeypatch):
     monkeypatch.delattr(bn, "Transform")
     assert A.make_transform_class() is None
+
+
+def test_detection_caps_are_logged_as_warnings():
+    noise = b"UPX!" * 1100
+    info = A.detect_view(pe_view(packed_pe(False, 8, 0x26).data + noise))
+    assert info is not None and "magic-scan-capped" in info.evidence
+    warnings = [message for level, message in bn.logs if level == "warn"]
+    assert any("detection: at least 1024 UPX! markers" in message for message in warnings)
+    bn.logs.clear()
+    A.unpack_view(pe_view(packed_pe(False, 8, 0x26).data + noise))
+    assert any("at least 1024 UPX! markers" in message for level, message in bn.logs if level == "warn")
+    bn.logs.clear()
+    assert A.detect_view(pe_view()) is not None
+    assert not any("detection:" in message for level, message in bn.logs if level == "warn")
+
+
+def test_embedded_packed_file_is_not_unpacked_by_the_view_commands():
+    from upx_unpacker.core.errors import UnsupportedError
+
+    data = pe_sample(True).data + packed_pe(False, 8, 0x26).data
+    info = A.detect_view(pe_view(data))
+    assert info is not None and info.embedded and not info.unpackable
+    with pytest.raises(UnsupportedError, match="embedded"):
+        A.unpack_view(pe_view(data))

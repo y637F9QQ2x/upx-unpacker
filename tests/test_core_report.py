@@ -240,3 +240,25 @@ def test_a_guessed_filter_is_visible_in_the_status():
     # Not guessed: unchanged texts.
     assert R.unpack_status(result) == "complete" and "guessed" not in R.unpack_markdown(result)
     assert "guessed" not in R.unpack_summary(result)
+
+
+def test_embedded_and_cap_evidence_in_the_report():
+    outer = pb.build_pe([(".text", b"\x90" * 600, pb.CODE)], 0, is64=True).data
+    info = D.detect_upx(outer + packed_pe(False, 8, 0x26).data)
+    assert info is not None and info.embedded
+    summary = R.detection_summary(info)
+    assert "cannot be unpacked: the UPX data at 0x" in summary and "embedded in this file" in summary
+    md = R.detection_markdown(info)
+    assert "| Confidence | 20% |" in md and "| Can be unpacked | no: the UPX data at 0x" in md
+    assert "- the UPX data belongs to a UPX-packed file embedded in this one" in md
+    assert "UPX data belongs to a UPX-packed file embedded in this one" in R.CONFIDENCE_LEGEND
+    for token in (D.EVIDENCE_EMBEDDED, D.EVIDENCE_MAGIC_CAPPED, D.EVIDENCE_PROBES_CAPPED,
+                  "first-block-is-foreign-elf-header"):
+        assert R.describe_evidence(token) != token
+    assert "1024" in R.describe_evidence(D.EVIDENCE_MAGIC_CAPPED)
+    assert "64" in R.describe_evidence(D.EVIDENCE_PROBES_CAPPED)
+
+
+def test_confidence_legend_covers_unconfirmed_elf_chains():
+    assert "first ELF block could not be confirmed" in R.CONFIDENCE_LEGEND
+    assert "wiped" in R.CONFIDENCE_LEGEND and "100%" in R.CONFIDENCE_LEGEND

@@ -553,3 +553,10 @@ def test_trailer_padding_of_256_mib_is_skipped_quickly():
         found = D.find_trailer_packheader(padded)
     assert found == D.find_trailer_packheader(packed)
     assert timer.elapsed < 5.0
+
+
+def test_probe_cap_is_reported_in_the_evidence():
+    info = D.detect_upx(_lzma_candidates(D._MAX_PROBES + 10))
+    assert info is not None and D.EVIDENCE_PROBES_CAPPED in info.evidence
+    few = D.detect_upx(_lzma_candidates(3))
+    assert few is not None and D.EVIDENCE_PROBES_CAPPED not in few.evidence
