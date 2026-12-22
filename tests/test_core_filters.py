@@ -298,6 +298,19 @@ def test_ppcbxx_known_vector():
         F.apply_filter(data, 0xD0, 0, 16)
 
 
+def test_ppcbxx_leaves_the_word_at_the_4_mib_limit_alone():
+    # The packer converts words below 1 << 22 only; a marker-matching b/bl at exactly
+    # 0x400000 was never filtered, so unfilter must not rewrite it either.
+    limit = 1 << 22
+    data = bytearray(limit + 8)
+    struct.pack_into(">I", data, 8, 0x48000011)  # bl +0x10, converted by the packer
+    struct.pack_into(">I", data, limit, 0x48C00019)  # opcode 18 with marker 3 in bits 22-25
+    data = bytes(data)
+    res = F.apply_filter(data, 0xD0, 0, 3)
+    assert res.calls == 1 and res.data[limit:] == data[limit:]
+    assert F.unfilter(res.data, 0xD0, 0, 3) == data
+
+
 def test_auipc_known_vector():
     # auipc a0, 0x12345 ; addi a0, a0, 0x678  ->  address 0x12345678 folded in big endian.
     data = le_words(0x12345517, 0x67850513)

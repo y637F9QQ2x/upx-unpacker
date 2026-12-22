@@ -45,24 +45,24 @@ core_version = "6.0.0-fake"
 logs: List[Tuple[str, str]] = []
 
 
-def log_debug(message: Any, logger: str = "") -> None:
-    logs.append(("debug", str(message)))
+def log_debug(text: Any, logger: str = "") -> None:
+    logs.append(("debug", str(text)))
 
 
-def log_info(message: Any, logger: str = "") -> None:
-    logs.append(("info", str(message)))
+def log_info(text: Any, logger: str = "") -> None:
+    logs.append(("info", str(text)))
 
 
-def log_warn(message: Any, logger: str = "") -> None:
-    logs.append(("warn", str(message)))
+def log_warn(text: Any, logger: str = "") -> None:
+    logs.append(("warn", str(text)))
 
 
-def log_error(message: Any, logger: str = "") -> None:
-    logs.append(("error", str(message)))
+def log_error(text: Any, logger: str = "") -> None:
+    logs.append(("error", str(text)))
 
 
-def log_alert(message: Any, logger: str = "") -> None:
-    logs.append(("alert", str(message)))
+def log_alert(text: Any, logger: str = "") -> None:
+    logs.append(("alert", str(text)))
 
 
 class Logger:
@@ -274,16 +274,16 @@ class Settings:
             raise KeyError(key)
         return Settings.values.get(key, Settings.schema[key]["default"])
 
-    def get_bool(self, key: str, view: Any = None) -> bool:
+    def get_bool(self, key: str, resource: Any = None) -> bool:
         return bool(self._get(key))
 
-    def get_integer(self, key: str, view: Any = None) -> int:
+    def get_integer(self, key: str, resource: Any = None) -> int:
         return int(self._get(key))
 
-    def get_double(self, key: str, view: Any = None) -> float:
+    def get_double(self, key: str, resource: Any = None) -> float:
         return float(self._get(key))
 
-    def get_string(self, key: str, view: Any = None) -> str:
+    def get_string(self, key: str, resource: Any = None) -> str:
         return str(self._get(key))
 
     def _set(self, key: str, value: Any) -> bool:
@@ -292,13 +292,13 @@ class Settings:
         Settings.values[key] = value
         return True
 
-    def set_bool(self, key: str, value: bool, view: Any = None, scope: Any = None) -> bool:
+    def set_bool(self, key: str, value: bool, resource: Any = None, scope: Any = None) -> bool:
         return self._set(key, bool(value))
 
-    def set_integer(self, key: str, value: int, view: Any = None, scope: Any = None) -> bool:
+    def set_integer(self, key: str, value: int, resource: Any = None, scope: Any = None) -> bool:
         return self._set(key, int(value))
 
-    def set_string(self, key: str, value: str, view: Any = None, scope: Any = None) -> bool:
+    def set_string(self, key: str, value: str, resource: Any = None, scope: Any = None) -> bool:
         return self._set(key, str(value))
 
 
@@ -467,6 +467,7 @@ class FakeBinaryView:
         self._undo_depth = 0
         self.tag_types: Dict[str, TagType] = {}
         self._tags: List[Tuple[int, Tag]] = []
+        self._auto_tags: List[Tag] = []
         self.view = f"Linear:{view_type}"
         self.navigations: List[Tuple[str, int]] = []
 
@@ -515,18 +516,18 @@ class FakeBinaryView:
     def get_symbol_at(self, addr: int, namespace: Any = None) -> Optional[Symbol]:
         return self.symbols.get(addr)
 
-    def define_user_symbol(self, symbol: Symbol) -> None:
-        self.symbols[symbol.address] = symbol
+    def define_user_symbol(self, sym: Symbol) -> None:
+        self.symbols[sym.address] = sym
 
-    def define_auto_symbol(self, symbol: Symbol) -> None:
-        symbol.auto = True
-        self.symbols[symbol.address] = symbol
+    def define_auto_symbol(self, sym: Symbol) -> None:
+        sym.auto = True
+        self.symbols[sym.address] = sym
 
-    def undefine_user_symbol(self, symbol: Symbol) -> None:
-        self.symbols.pop(symbol.address, None)
+    def undefine_user_symbol(self, sym: Symbol) -> None:
+        self.symbols.pop(sym.address, None)
 
-    def store_metadata(self, key: str, value: Any, isAuto: bool = False) -> None:
-        self.metadata[key] = value
+    def store_metadata(self, key: str, md: Any, flags: Any = None, isAuto: Optional[bool] = None) -> None:
+        self.metadata[key] = md
 
     def query_metadata(self, key: str) -> Any:
         return self.metadata[key]
@@ -554,14 +555,26 @@ class FakeBinaryView:
     def add_tag(self, addr: int, tag_type_name: str, data: str, user: bool = True) -> None:
         if tag_type_name not in self.tag_types:
             raise ValueError(f"unknown tag type {tag_type_name}")
-        self._tags.append((addr, Tag(self.tag_types[tag_type_name], data)))
+        tag = Tag(self.tag_types[tag_type_name], data)
+        self._tags.append((addr, tag))
+        if not user:
+            self._auto_tags.append(tag)
 
     @property
     def tags(self) -> List[Tuple[int, Tag]]:
         return list(self._tags)
 
+    def get_tags(self, auto: Optional[bool] = None) -> List[Tuple[int, Tag]]:
+        if auto is None:
+            return list(self._tags)
+        return [(a, t) for a, t in self._tags if any(t is x for x in self._auto_tags) == auto]
+
     def get_tags_at(self, addr: int, auto: Optional[bool] = None) -> List[Tag]:
         return [t for a, t in self._tags if a == addr]
+
+    def remove_user_data_tag(self, addr: int, tag: Tag) -> None:
+        if not any(tag is x for x in self._auto_tags):
+            self._tags = [(a, t) for a, t in self._tags if not (a == addr and t is tag)]
 
     def remove_user_data_tags_of_type(self, addr: int, tag_type: str) -> None:
         self._tags = [(a, t) for a, t in self._tags if not (a == addr and t.type.name == tag_type)]
@@ -581,11 +594,11 @@ class FakeBinaryView:
             self._undo_depth -= 1
             self.undo_log.append("commit")
 
-    def begin_undo_actions(self) -> str:
+    def begin_undo_actions(self, anonymous_allowed: bool = True) -> str:
         self.undo_log.append("begin")
         return "undo-1"
 
-    def commit_undo_actions(self, token: Optional[str] = None) -> None:
+    def commit_undo_actions(self, id: Optional[str] = None) -> None:
         self.undo_log.append("commit")
 
 

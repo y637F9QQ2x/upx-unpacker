@@ -603,6 +603,9 @@ class _ElfUnpacker:
         if index is None or index >= len(phdrs):
             self.msgs.issue("PT_DYNAMIC not found; the original DT_INIT was not restored")
             return
+        if phdrs[index].p_type != PT_DYNAMIC:
+            self.msgs.issue("PT_DYNAMIC of the unpacked file does not match; DT_INIT not restored")
+            return
         tags = {tag for tag, _ in entries}
         upx_dt_init = DT_INIT if DT_INIT in tags else DT_PREINIT_ARRAY if DT_PREINIT_ARRAY in tags else (
             DT_INIT_ARRAY if DT_INIT_ARRAY in tags else 0

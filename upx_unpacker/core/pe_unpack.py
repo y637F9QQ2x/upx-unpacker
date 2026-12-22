@@ -1118,13 +1118,15 @@ class _PEUnpacker:
                         if len(positions) + len(small) >= _MAX_RELOCS:
                             raise LimitError("too many relocations")
                         small.append(((value + image.rvamin) & 0xFFFFFFFF, rtype))
+            # Validate every position before the first pointer is rewritten, so a failure leaves the image as it was.
+            outside = next((p for p in positions if p + width > limit), None)
+            if outside is not None:
+                raise ParseError(f"relocation at 0x{outside:x} lies outside the image")
             add = header.opt.image_base + image.rvamin
             mask = (1 << bits) - 1
             for index, p in enumerate(positions):
                 if not index & 0xFFFF:
                     self.monitor.check()
-                if p + width > limit:
-                    raise ParseError(f"relocation at 0x{p:x} lies outside the image")
                 raw = image.data[p : p + width]
                 value = int.from_bytes(raw, "big")  # undo the byte swap
                 image.data[p : p + width] = ((value + add) & mask).to_bytes(width, "little")
@@ -1179,6 +1181,7 @@ class _PEUnpacker:
             self.msgs.issue("the packed resource directory is not in the last section; resources not restored")
             return ext
         limit = last.virtual_address + last.raw_size - p_rva
+        snapshot = bytes(image.data)  # roll back leaves already copied if a later one fails
         try:
             tree = _ResourceTree(self.pe, p_rva, limit, self.monitor)
             # Leaves may share one data entry: copy each (offset, size) once, and
@@ -1209,6 +1212,7 @@ class _PEUnpacker:
                     image.offset(o_rva, tree.dirsize)  # must fit before build() allocates it
                     image.write(o_rva, tree.build())
         except ParseError as exc:
+            image.data[:] = snapshot
             self.msgs.issue(f"resources not restored: {exc}")
             return ext
         self.restored.append("resources")

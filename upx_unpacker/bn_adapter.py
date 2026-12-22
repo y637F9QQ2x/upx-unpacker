@@ -35,6 +35,10 @@ OEP_SYMBOL = "upx_original_entry"
 COMMENT_PREFIX = "[UPX]"
 TAG_TYPE = "UPX"
 TAG_ICON = "U"
+ENTRY_TAG_TEXT = "UPX loader entry"
+OEP_TAG_TEXT = "original entry point (after decompression)"
+#: The data texts of the tags this plugin adds; Clear Annotations removes only these.
+PLUGIN_TAG_TEXTS = (ENTRY_TAG_TEXT, OEP_TAG_TEXT)
 
 SETTING_MAX_OUTPUT = "upx_unpacker.maxOutputMiB"
 SETTING_VERIFY = "upx_unpacker.verifyChecksums"
@@ -495,7 +499,7 @@ def annotate(bv: Any, info: UPXInfo, result: Optional[UnpackResult] = None) -> A
             if _set_comment(bv, entry, f"UPX loader entry ({info.format_name}, {info.method_name})"):
                 note.actions.append("entry-comment")
                 note.lines.append(f"commented the UPX loader entry at 0x{entry:x}")
-                if _add_tag(bv, entry, "UPX loader entry"):
+                if _add_tag(bv, entry, ENTRY_TAG_TEXT):
                     note.actions.append("entry-tag")
         if result is not None:
             address = original_entry_address(bv, result)
@@ -521,7 +525,7 @@ def annotate(bv: Any, info: UPXInfo, result: Optional[UnpackResult] = None) -> A
                     note.actions.append("oep-symbol")
                 else:
                     kept.append("symbol")
-                if _add_tag(bv, address, "original entry point (after decompression)"):
+                if _add_tag(bv, address, OEP_TAG_TEXT):
                     note.actions.append("oep-tag")
                 if note.oep_marked:
                     parts = [p for p, a in (("comment", "oep-comment"), (f"symbol `{OEP_SYMBOL}`", "oep-symbol"))
@@ -604,26 +608,40 @@ def _plugin_symbols(bv: Any) -> List[Any]:
     return [s for s in symbols if not getattr(s, "auto", False)]
 
 
+def _user_tags(bv: Any) -> List[Any]:
+    getter = getattr(bv, "get_tags", None)
+    if callable(getter):
+        try:
+            return list(getter(auto=False))  # user tags only: auto tags are not removable as user tags
+        except TypeError:
+            pass  # an API without the ``auto`` filter
+    tags = getattr(bv, "tags", None)
+    if not isinstance(tags, list):
+        tags = list(getter()) if callable(getter) else []
+    return tags
+
+
 def _remove_tags(bv: Any) -> List[str]:
+    """Remove the plugin's own tags (type ``UPX`` and one of its texts), each one individually."""
     removed: List[str] = []
     try:
-        tags = getattr(bv, "tags", None)
-        if not isinstance(tags, list):
-            getter = getattr(bv, "get_tags", None)
-            tags = list(getter()) if callable(getter) else []
+        tags = _user_tags(bv)
     except Exception:
         tags = []
+    remover = getattr(bv, "remove_user_data_tag", None)
+    if not callable(remover):
+        return removed
     for item in tags:
         try:
             address, tag = item
             if getattr(getattr(tag, "type", None), "name", None) != TAG_TYPE:
                 continue
-            remover = getattr(bv, "remove_user_data_tags_of_type", None)
-            if callable(remover):
-                remover(address, TAG_TYPE)
-            else:
-                bv.remove_user_data_tag(address, tag)
-            removed.append(f"tag@0x{address:x}")
+            if getattr(tag, "data", None) not in PLUGIN_TAG_TEXTS:
+                continue  # a tag the user made under a "UPX" tag type of their own
+            remover(address, tag)
+            entry = f"tag@0x{address:x}"
+            if entry not in removed:
+                removed.append(entry)
         except Exception:
             continue
     return removed

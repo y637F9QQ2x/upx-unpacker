@@ -86,7 +86,7 @@ def test_version(manifest):
     from upx_unpacker import __version__
 
     version = manifest["version"]
-    assert version == "1.0.5" == __version__
+    assert version == "1.0.6" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
@@ -181,6 +181,10 @@ def test_ci_runs_the_full_matrix_with_coverage():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "coverage run", "coverage report"):
         assert needle in ci, needle
+    assert "macos" not in ci  # macOS runners are scarce; the matrix is ubuntu and windows only
+    readme = _read("README.md")
+    assert "Run the tests as CI does (Python 3.10-3.13 on Linux and Windows):" in readme
+    assert "macOS):" not in readme  # the README must not claim a CI platform the matrix does not have
     release = _read(os.path.join(".github", "workflows", "release.yml"))
     assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release
 

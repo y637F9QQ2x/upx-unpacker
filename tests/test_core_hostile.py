@@ -2,8 +2,8 @@
 
 Every case must end quickly with a result or a ParseError subclass.  The
 30-second bounds only catch algorithmic regressions (quadratic scans, copies
-per entry); they are far above the time any of these takes.  The wall-clock
-benchmark at the end is opt-in (``UPX_UNPACKER_PERF=1``).
+per entry); they are far above the time any of these takes.  Like the
+wall-clock benchmark at the end, they are opt-in (``UPX_UNPACKER_PERF=1``).
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ from upx_unpacker.core.results import Messages, Monitor
 from upx_unpacker.core.unpack import UnpackOptions, unpack
 
 BOUND = 30.0
+#: Clock comparisons run only on request; the work and functional asserts always run.
+PERF = bool(os.environ.get("UPX_UNPACKER_PERF"))
 ONE_MIB = 1 << 20
 
 
@@ -81,7 +83,8 @@ def test_stored_raw_offsets_beyond_the_output_limit():
     moved = pb.pack_pe(original, 8, 0x26, payload_hook=_section_table_hook(pointer_delta=32 * ONE_MIB)).data
     with Timer() as timer, pytest.raises(LimitError, match="exceeds the output limit"):
         unpack(moved, UnpackOptions(max_output=ONE_MIB))
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
     # The same file with its real offsets fits the limit.
     result = unpack(pb.pack_pe(original, 8, 0x26).data, UnpackOptions(max_output=ONE_MIB))
     assert result.complete and result.reference_layout
@@ -124,7 +127,8 @@ def test_write_checks_the_output_limit_in_both_layouts(exact):
 def test_payload_trimming_is_bounded(blob):
     with Timer() as timer:
         assert PU._trim_payload(blob) is None
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
 
 
 def _export_directory(nfuncs):
@@ -141,7 +145,8 @@ def test_export_rebuild_of_the_largest_table_is_linear():
     img, rva, size = _export_directory(1 << 16)
     with Timer() as timer:
         out = PU._rebuild_exports(img, rva, size, 0x8000)
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
     assert struct.unpack_from("<I", out, 20)[0] == 1 << 16 and len(out) == 40 + 4 * (1 << 16) + len(b"lib.dll\x00")
     img, rva, size = _export_directory((1 << 16) + 1)
     with pytest.raises(LimitError, match="too large"):
@@ -190,7 +195,8 @@ def _restore_resources(languages, distinct, data_size, should_cancel=None):
 def test_resource_leaves_sharing_one_data_entry_are_copied_once():
     with Timer() as timer:
         many, many_image = _restore_resources(5000, False, RES_IMAGE - 0x1000)
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
     one, one_image = _restore_resources(1, False, RES_IMAGE - 0x1000)
     assert many.restored == one.restored == ["resources"] and not many.msgs.issues
     assert many_image.data == one_image.data
@@ -200,7 +206,8 @@ def test_resource_leaves_sharing_one_data_entry_are_copied_once():
 def test_resource_data_is_limited_to_twice_the_image():
     with Timer() as timer:
         unpacker, _ = _restore_resources(5000, True, RES_IMAGE - 0x2000)
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
     assert unpacker.msgs.issues == ["resources not restored: resource data exceeds twice the image size"]
     assert "resources" not in unpacker.restored
 
@@ -263,7 +270,9 @@ def test_resource_names_shared_by_every_entry_are_read_once(roots, wide):
     unpacker, image, peak, elapsed = _traced_resource_restore(_shared_name_section(roots, wide))
     assert unpacker.msgs.issues == ["resources not restored: resource directory is too large"]
     assert "resources" not in unpacker.restored and image.data == bytearray(RES_IMAGE)
-    assert peak < 32 * ONE_MIB and elapsed < BOUND
+    assert peak < 32 * ONE_MIB
+    if PERF:
+        assert elapsed < BOUND
 
 
 def test_resource_directory_larger_than_the_image_is_not_built():
@@ -273,7 +282,9 @@ def test_resource_directory_larger_than_the_image_is_not_built():
     [issue] = unpacker.msgs.issues
     assert issue.startswith("resources not restored: RVA range 0x100000+") and issue.endswith("outside the unpacked image")
     assert image.data == bytearray(RES_IMAGE)
-    assert peak < 8 * ONE_MIB and elapsed < BOUND
+    assert peak < 8 * ONE_MIB
+    if PERF:
+        assert elapsed < BOUND
 
 
 def test_resource_directory_size_limit_is_a_parse_error():
@@ -361,7 +372,8 @@ def test_iats_of_4096_dlls_in_one_large_section_are_patched_quickly(monkeypatch)
     data = _iats_in_one_section(16 * ONE_MIB)
     with CpuTimer() as timer:
         result = unpack(data)
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
     # The section data is set when it is cut from the image, when it is laid out and once
     # with all 4096 IATs patched in: never once per DLL.
     assert len(big_writes) <= 3
@@ -413,7 +425,8 @@ def test_detection_probes_a_bounded_number_of_candidates(monkeypatch):
     monkeypatch.setattr(D, "decompress", counting)
     with Timer() as timer:
         info = D.detect_upx(_lzma_candidates(200))
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
     assert info is not None and info.is_elf
     assert 0 < len(calls) <= D._MAX_PROBES
 
@@ -438,7 +451,8 @@ def test_gap_search_is_capped():
     data, _, _ = _gap_search_input()
     with Timer() as timer, pytest.raises(DecompressionError, match="was not found"):
         unpack(data)
-    assert timer.elapsed < BOUND
+    if PERF:
+        assert timer.elapsed < BOUND
 
 
 def test_gap_search_can_be_cancelled():

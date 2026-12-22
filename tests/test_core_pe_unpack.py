@@ -730,6 +730,24 @@ def test_sixteen_bit_relocation_lists_are_counted(monkeypatch):
     assert unpacker.msgs.issues == [] and "base relocations (65)" in unpacker.restored
 
 
+def test_pe32_plus_relocation_outside_the_image_leaves_every_pointer_unchanged():
+    # The last fixup passes decode_relocs (4 bytes fit) but its 8-byte pointer does not:
+    # no earlier pointer may be rewritten before that is found.
+    _, unpacker, _, header, image = _unpacker_and_payload(is64=True)
+    assert header.is64
+    last = len(image.data) - 6
+    stream_at = 0x400
+    assert last > stream_at + 0x100
+    stream = b"\x14" + b"\xf0\x00\x00" + struct.pack("<I", last - 0x10) + b"\x00"  # fixups at 0x10 and last
+    image.data[stream_at : stream_at + len(stream)] = stream
+    image.data[0x10:0x18] = struct.pack(">Q", 0x1234)
+    before = bytes(image.data)
+    extra = struct.pack("<IB", stream_at, 0) + b"\x00\x00"
+    assert unpacker._relocs(image, header, extra + bytes(4), 0, len(extra), 0, False, 0) == 5
+    assert unpacker.msgs.issues == [f"base relocations could not be decoded: relocation at 0x{last:x} lies outside the image"]
+    assert bytes(image.data) == before and not unpacker.restored
+
+
 def test_relocations_beyond_4_gib_are_an_issue():
     _, unpacker, _, header, _ = _unpacker_and_payload()
     image = PU._Image(bytearray(0x2000), 0xFFFFF000)
@@ -811,6 +829,18 @@ def test_resource_restore_problems_are_issues():
     unpacker.pe = _replace_dir(other, P.DIR_RESOURCE, (0x1000, 0x40))
     unpacker._resources(image, PU._Header(bytes(header.blob)), extra, 0, len(extra))
     assert any("not in the last section" in i for i in unpacker.msgs.issues)
+
+
+def test_failed_resource_restore_rolls_back_copied_leaves():
+    # The leaf is copied and the icon count patched before the directory check fails:
+    # "resources not restored" must then hold, so the image is rolled back.
+    unpacker, header, image, extra = _resource_unpacker(_icon_resource_section(), icondir_count=3)
+    header.set_directory(P.DIR_RESOURCE, image.rvamin + len(image.data) + 0x100, 0x100)
+    before = bytes(image.data)
+    assert image.read(RES_ORIGINAL, 6) != struct.pack("<HHH", 0, 1, 3)
+    assert unpacker._resources(image, header, extra, 0, len(extra)) == 2
+    assert len(unpacker.msgs.issues) == 1 and unpacker.msgs.issues[0].startswith("resources not restored: ")
+    assert bytes(image.data) == before and "resources" not in unpacker.restored
 
 
 def test_imports_before_a_damaged_entry_are_kept(monkeypatch):

@@ -259,7 +259,7 @@ unpack a file, it remains the reference to rely on.
 
 ## Development
 
-Run the tests as CI does (Python 3.10-3.13 on Linux, Windows and macOS):
+Run the tests as CI does (Python 3.10-3.13 on Linux and Windows):
 
 ```
 python -m pip install pytest "coverage[toml]"

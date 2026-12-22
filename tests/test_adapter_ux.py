@@ -100,6 +100,19 @@ def test_clear_annotations_removes_only_plugin_items():
     assert A.clear_annotations(view) == []
 
 
+def test_clear_annotations_keeps_user_tags_of_type_upx_and_reports_each_address_once():
+    view = pe_view()
+    view.create_tag_type(A.TAG_TYPE, A.TAG_ICON)
+    view.add_tag(0x10, A.TAG_TYPE, "manual triage: unpacking stub")  # the user's own tag of type "UPX"
+    view.add_tag(0x10, A.TAG_TYPE, A.ENTRY_TAG_TEXT)
+    view.add_tag(0x20, A.TAG_TYPE, A.ENTRY_TAG_TEXT)
+    view.add_tag(0x20, A.TAG_TYPE, A.OEP_TAG_TEXT)  # two plugin tags at one address
+    view.add_tag(0x30, A.TAG_TYPE, A.OEP_TAG_TEXT, False)  # an auto tag cannot be removed as a user tag
+    removed = A.clear_annotations(view)
+    assert removed == ["tag@0x10", "tag@0x20"]
+    assert [(a, t.data) for a, t in view.tags] == [(0x10, "manual triage: unpacking stub"), (0x30, A.OEP_TAG_TEXT)]
+
+
 def test_clear_annotations_survives_missing_or_failing_apis():
     class Minimal(bn.FakeBinaryView):
         def remove_metadata(self, key):
@@ -119,12 +132,15 @@ def test_clear_annotations_survives_missing_or_failing_apis():
         def remove_user_data_tags_of_type(self, addr, tag_type):
             raise RuntimeError("read only")
 
+        def remove_user_data_tag(self, addr, tag):
+            raise RuntimeError("read only")
+
     view = Minimal(b"\x00" * 64)
     view.store_metadata(A.STATE_KEY, "{}")
     view.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 4, A.OEP_SYMBOL))
     view.set_comment_at(8, "[UPX] old")
     view.create_tag_type(A.TAG_TYPE, A.TAG_ICON)
-    view.add_tag(8, A.TAG_TYPE, "x")
+    view.add_tag(8, A.TAG_TYPE, A.ENTRY_TAG_TEXT)
     view.create_tag_type("Other", "O")
     view.add_tag(9, "Other", "keep")
     assert A.clear_annotations(view) == []
@@ -156,7 +172,7 @@ def test_clear_annotations_survives_missing_or_failing_apis():
 
     legacy = LegacyRemoval(b"\x00" * 16)
     legacy.create_tag_type(A.TAG_TYPE, A.TAG_ICON)
-    legacy.add_tag(3, A.TAG_TYPE, "x")
+    legacy.add_tag(3, A.TAG_TYPE, A.OEP_TAG_TEXT)
     assert A.clear_annotations(legacy) == ["tag@0x3"] and legacy._tags == []
 
     class SymbolTable(bn.FakeBinaryView):

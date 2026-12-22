@@ -645,8 +645,8 @@ _PPC_LIMIT = 1 << 22
 
 def _unfilter_ppc(buf: bytearray, addvalue: int, cto8: int, should_cancel: _CancelCallback = None) -> int:
     calls = 0
-    last = min(len(buf) - 4, _PPC_LIMIT)
-    for pos in range(0, last + 1, 4):
+    size = min(len(buf), _PPC_LIMIT)  # the same bound as _filter_ppc
+    for pos in range(0, size - 3, 4):
         if should_cancel is not None and not pos & (_POLL_MASK << 2):
             _cancel(should_cancel)
         word = _be32(buf, pos)

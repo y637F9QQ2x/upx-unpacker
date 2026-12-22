@@ -2,7 +2,8 @@
 
 The layout, Python 3.10 grammar, relative imports and core purity are checked
 in ``test_structure.py``; this module adds the forbidden calls and modules,
-the one allowed file deletion and the core's no-file-I/O rule.
+the one allowed file deletion, the core's no-file-I/O rule and the opt-in
+rule for elapsed-time asserts in the tests.
 """
 
 from __future__ import annotations
@@ -141,3 +142,63 @@ def test_core_does_no_file_io(path):
             assert node.func.id != "open", f"{_rel(path)}:{node.lineno} opens a file"
         if isinstance(node, ast.Attribute):
             assert node.attr not in ("write_text", "write_bytes", "read_text", "read_bytes", "mkdir"), _rel(path)
+
+
+TEST_FILES = _python_files(os.path.dirname(os.path.abspath(__file__)))
+_CLOCKS = {"monotonic", "process_time", "perf_counter", "time", "monotonic_ns", "process_time_ns", "perf_counter_ns"}
+#: Names that hold a measured duration or a seconds budget in this suite's tests.
+_TIMING_NAMES = {"elapsed", "slowest", "BOUND"}
+
+
+def _unguarded_clock_asserts(tree: ast.AST) -> list:
+    """Lines of asserts on a clock or a duration outside an ``UPX_UNPACKER_PERF`` guard."""
+    found = []
+
+    def timing(node: ast.AST) -> bool:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Attribute) and sub.attr in _CLOCKS and isinstance(sub.value, ast.Name) \
+                    and sub.value.id == "time":
+                return True
+            if isinstance(sub, ast.Attribute) and sub.attr in _TIMING_NAMES:
+                return True
+            if isinstance(sub, ast.Name) and sub.id in _TIMING_NAMES:
+                return True
+        return False
+
+    def is_guard(test: ast.AST) -> bool:
+        dump = ast.dump(test)
+        return "UPX_UNPACKER_PERF" in dump or any(isinstance(n, ast.Name) and n.id == "PERF" for n in ast.walk(test))
+
+    def visit(node: ast.AST, guarded: bool) -> None:
+        if isinstance(node, ast.Assert) and not guarded and timing(node):
+            found.append(node.lineno)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(is_guard(d) for d in node.decorator_list):
+            guarded = True  # skipif(not os.environ.get("UPX_UNPACKER_PERF"))
+        if isinstance(node, ast.If) and is_guard(node.test):
+            for child in node.body:
+                visit(child, True)
+            for child in node.orelse:
+                visit(child, guarded)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, guarded)
+
+    visit(tree, False)
+    return found
+
+
+def test_the_guard_check_finds_clock_and_duration_asserts():
+    bare = ast.parse("import time\nstarted = time.process_time()\nassert time.process_time() - started < 30\n")
+    duration = ast.parse("assert timer.elapsed < BOUND\nassert peak < 8 and elapsed < BOUND\nassert slowest < 5.0\n")
+    gated = ast.parse('import os, time\nif os.environ.get("UPX_UNPACKER_PERF"):\n    assert time.process_time() < 30\n'
+                      "if PERF:\n    assert timer.elapsed < BOUND\n")
+    skipped = ast.parse('@pytest.mark.skipif(not os.environ.get("UPX_UNPACKER_PERF"), reason="perf")\n'
+                        "def test_x():\n    assert timer.elapsed < 5.0\n")
+    assert _unguarded_clock_asserts(bare) == [3] and _unguarded_clock_asserts(duration) == [1, 2, 3]
+    assert _unguarded_clock_asserts(gated) == [] and _unguarded_clock_asserts(skipped) == []
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_elapsed_time_assert_runs_by_default(path):
+    # Shared CI runners under coverage are several times slower: timing checks are opt-in (UPX_UNPACKER_PERF).
+    assert _unguarded_clock_asserts(_tree(path)) == [], _rel(path)

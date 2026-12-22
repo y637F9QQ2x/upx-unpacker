@@ -11,7 +11,7 @@ import _elf_builder as eb
 from _samples import code_bytes, elf_sample
 from upx_unpacker.core import elf_unpack as EU
 from upx_unpacker.core.detect import detect_upx
-from upx_unpacker.core.elf import ProgramHeader
+from upx_unpacker.core.elf import ProgramHeader, parse_elf_header, parse_program_headers
 from upx_unpacker.core.errors import DecompressionError, LimitError, ParseError, UnsupportedError
 from upx_unpacker.core.results import Monitor
 from upx_unpacker.core.unpack import UnpackOptions, unpack
@@ -225,6 +225,24 @@ def test_shared_library_without_original_dt_init():
     result = unpack(bytes(packed))
     assert any("removed the DT_INIT entry added by UPX" in note for note in result.notes)
     assert unpacker.info is info
+
+
+def test_dt_init_is_not_written_through_a_phdr_that_is_not_pt_dynamic():
+    # The packed PT_DYNAMIC index must name a PT_DYNAMIC in the unpacked table too;
+    # otherwise the dynamic entries would be written over unrelated bytes (here the ELF header).
+    lib = eb.build_shlib()
+    packed = eb.pack_shlib(lib).data
+    unpacker = EU._ElfUnpacker(packed, detect_upx(packed), UnpackOptions(), Monitor())
+    header = parse_elf_header(lib.data)
+    phdrs = parse_program_headers(lib.data, header)
+    dyn = next(k for k, p in enumerate(unpacker.packed_phdrs) if p.p_type == 2)
+    assert phdrs[dyn].p_type == 2
+    phdrs[dyn], phdrs[0] = phdrs[0], phdrs[dyn]  # reordered table: a PT_LOAD at offset 0 sits at that index
+    out = bytearray(lib.data)
+    unpacker._restore_init(out, header, phdrs, lib.init_va)
+    assert out == lib.data
+    assert unpacker.msgs.issues == ["PT_DYNAMIC of the unpacked file does not match; DT_INIT not restored"]
+    assert not any("DT_INIT" in note for note in unpacker.msgs.notes)
 
 
 def test_android_shared_libraries_are_rejected():
