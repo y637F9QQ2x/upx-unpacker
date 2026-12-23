@@ -449,10 +449,11 @@ def _scan_packheaders(
         except ParseError:
             continue
         if _plausible_packheader(ph, strict=not require_magic):
-            found.append(ph)
+            # Capped only when a header beyond the limit exists, not when exactly the limit was found.
             if len(found) >= _MAX_MAGIC_HITS:
                 capped = True
                 break
+            found.append(ph)
     return found, capped
 
 
@@ -502,7 +503,8 @@ def _pe_format(pe: Optional[PEImage]) -> int:
     return 36 if pe is not None and pe.is64 else 9
 
 
-def _pe_detect(buf: bytes) -> Optional[UPXInfo]:
+def _pe_detect(buf: bytes, missed: Optional[List[str]] = None) -> Optional[UPXInfo]:
+    """Detect a packed PE; when nothing is found, scan caps are appended to *missed*."""
     try:
         pe: Optional[PEImage] = parse_pe(buf)
     except ParseError:
@@ -566,6 +568,8 @@ def _pe_detect(buf: bytes) -> Optional[UPXInfo]:
         elif layout or len(upx_names) >= 2:
             confidence = 25
         else:
+            if capped and missed is not None:
+                missed.append(EVIDENCE_MAGIC_CAPPED)
             return None
     if ph is not None and (upx_names or layout):
         confidence = min(100, confidence + 5)
@@ -600,8 +604,14 @@ def _plausible_first_block(b: BInfo, file_size: int, limit: int) -> bool:
 #: Results of :func:`_probe_first_block`.
 _PROBE_FAILED = 0
 _PROBE_ELF = 1
-#: The block is an ELF header of another class or byte order: the chain belongs to an embedded file.
+#: The block is an ELF header of another class or byte order and its machine field (raw bytes)
+#: differs from this file's: the chain belongs to an embedded file.
 _PROBE_FOREIGN_ELF = 2
+#: The block is an ELF header of another class or byte order but of this file's machine: the
+#: chain is this file's own and this file's class or byte order byte was altered.
+_PROBE_CLASS_MISMATCH = 3
+#: Offset of ``e_machine`` in an ELF header (the same for both classes).
+_E_MACHINE = 18
 
 
 def _probe_first_block(
@@ -620,7 +630,12 @@ def _probe_first_block(
     if out[:4] != ELF_MAGIC or len(out) < 16:
         return _PROBE_FAILED
     if header is not None and (out[4] != (2 if header.is64 else 1) or out[5] != (2 if header.big_endian else 1)):
-        return _PROBE_FOREIGN_ELF if out[4] in (1, 2) and out[5] in (1, 2) else _PROBE_FAILED
+        if out[4] not in (1, 2) or out[5] not in (1, 2):
+            return _PROBE_FAILED
+        # UPX keeps the original machine in the packed file, and e_machine sits at the same
+        # offset in both classes: compared as raw bytes it also tells a swapped byte order apart.
+        same_machine = out[_E_MACHINE : _E_MACHINE + 2] == buf[_E_MACHINE : _E_MACHINE + 2]
+        return _PROBE_CLASS_MISMATCH if same_machine else _PROBE_FOREIGN_ELF
     return _PROBE_ELF
 
 
@@ -629,7 +644,10 @@ def _cancel(should_cancel: _CancelCallback) -> None:
         raise CancelledError("detection cancelled")
 
 
-def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[UPXInfo]:
+def _elf_detect(
+    buf: bytes, should_cancel: _CancelCallback = None, missed: Optional[List[str]] = None
+) -> Optional[UPXInfo]:
+    """Detect a packed ELF; when nothing is found, scan caps are appended to *missed*."""
     try:
         header: Optional[ElfHeader] = parse_elf_header(buf)
     except ParseError:
@@ -642,19 +660,34 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
     probes = 0
     unprobed = 0
 
-    def consider(l_off: int, origin: str) -> None:
-        nonlocal probes, unprobed
-        _cancel(should_cancel)
+    def parse_chain(l_off: int, order: bool) -> Optional[Tuple[LInfo, PInfo, BInfo, bool]]:
         try:
-            linfo = parse_l_info(buf, l_off, be)
-            pinfo = parse_p_info(buf, l_off + L_INFO_SIZE, be)
-            binfo = parse_b_info(buf, l_off + L_INFO_SIZE + P_INFO_SIZE, be)
+            linfo = parse_l_info(buf, l_off, order)
+            pinfo = parse_p_info(buf, l_off + L_INFO_SIZE, order)
+            binfo = parse_b_info(buf, l_off + L_INFO_SIZE + P_INFO_SIZE, order)
         except ParseError:
-            return
+            return None
         p_ok = plausible_p_info(pinfo) and binfo.sz_unc <= pinfo.filesize
         limit = max(_PROBE_HEADER_LIMIT, pinfo.blocksize if p_ok else 0)
         if not _plausible_first_block(binfo, len(buf), limit):
+            return None
+        return linfo, pinfo, binfo, p_ok
+
+    def consider(l_off: int, origin: str) -> None:
+        nonlocal probes, unprobed
+        _cancel(should_cancel)
+        other_order = False
+        chain = parse_chain(l_off, be)
+        if chain is None and header is not None:
+            # A chain that parses only in the other byte order can belong to an embedded file
+            # of that byte order; it is kept only if its first block proves that below.
+            chain = parse_chain(l_off, not be)
+            if chain is None or not (chain[0].magic_ok and chain[3]):
+                return
+            other_order = True
+        if chain is None:
             return
+        linfo, pinfo, binfo, p_ok = chain
         method = binfo.method if binfo.method in SUPPORTED_METHODS else (ph.method if ph else 0)
         notes = [origin]
         score = 40
@@ -675,6 +708,8 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
             probe = _probe_first_block(buf, binfo, method, header, should_cancel)
         else:
             unprobed += 1
+        if other_order and probe != _PROBE_FOREIGN_ELF:
+            return
         if probe == _PROBE_ELF:
             score += 35
             notes.append("first-block-is-elf-header")
@@ -683,6 +718,8 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
         elif probe == _PROBE_FOREIGN_ELF:
             notes.extend(("first-block-is-foreign-elf-header", EVIDENCE_EMBEDDED))
             score = min(score, _EMBEDDED_CONFIDENCE)
+        elif probe == _PROBE_CLASS_MISMATCH:
+            notes.append("first-block-class-mismatch")
         chains.append((score, linfo, pinfo, binfo, notes))
 
     if trailer:
@@ -705,6 +742,8 @@ def _elf_detect(buf: bytes, should_cancel: _CancelCallback = None) -> Optional[U
     caps = ([EVIDENCE_MAGIC_CAPPED] if magic_capped else []) + ([EVIDENCE_PROBES_CAPPED] if unprobed else [])
     if not chains:
         if ph is None:
+            if missed is not None:
+                missed.extend(caps)
             return None
         return UPXInfo(
             version=ph.version,
@@ -797,25 +836,43 @@ def _with_release(info: Optional[UPXInfo], buf: bytes, should_cancel: _CancelCal
     return replace(info, release=release) if release else info
 
 
-def detect_upx(data: BytesLike, *, should_cancel: _CancelCallback = None) -> Optional[UPXInfo]:
+def detect_upx(
+    data: BytesLike, *, should_cancel: _CancelCallback = None, on_cap: Optional[Callable[[str], None]] = None
+) -> Optional[UPXInfo]:
     """Detect UPX packing in a PE or ELF image.
 
     Returns ``None`` when nothing UPX-like is found.  Never raises for
     malformed input.  *should_cancel* is polled while ELF block chains are
     searched and probed and while the release string is searched for;
     returning True raises :class:`~.errors.CancelledError`.
+
+    A result lists the scan caps that were hit in its evidence.  When nothing
+    is found, *on_cap* (if given) is called once per cap token instead
+    (:data:`EVIDENCE_MAGIC_CAPPED`, :data:`EVIDENCE_PROBES_CAPPED`), so a
+    "not packed" answer can say that the scan stopped early.
     """
     buf = as_bytes(data)
+    missed: List[str] = []
+    info = _detect(buf, should_cancel, missed)
+    if info is None and on_cap is not None:
+        for token in missed:
+            on_cap(token)
+    return info
+
+
+def _detect(buf: bytes, should_cancel: _CancelCallback, missed: List[str]) -> Optional[UPXInfo]:
     try:
         if is_pe(buf):
-            return _with_release(_pe_detect(buf), buf, should_cancel)
+            return _with_release(_pe_detect(buf, missed), buf, should_cancel)
         if buf[:4] == ELF_MAGIC:
-            return _with_release(_elf_detect(buf, should_cancel), buf, should_cancel)
+            return _with_release(_elf_detect(buf, should_cancel, missed), buf, should_cancel)
     except ParseError:  # pragma: no cover - defensive, parsers are guarded above
         return None
     headers, capped = _scan_packheaders(buf)
     headers.sort(key=lambda ph: (not ph.checksum_ok, ph.offset))
     if not headers:
+        if capped:
+            missed.append(EVIDENCE_MAGIC_CAPPED)
         return None
     ph = headers[0]
     evidence = ("packheader-magic", EVIDENCE_MAGIC_CAPPED) if capped else ("packheader-magic",)

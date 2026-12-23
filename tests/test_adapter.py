@@ -508,3 +508,20 @@ def test_embedded_packed_file_is_not_unpacked_by_the_view_commands():
     assert info is not None and info.embedded and not info.unpackable
     with pytest.raises(UnsupportedError, match="embedded"):
         A.unpack_view(pe_view(data))
+
+
+def test_detection_caps_of_a_scan_that_found_nothing_are_logged_and_reported():
+    noise = b"UPX!" * 1100
+    caps = []
+    assert A.detect_view(pe_view(pe_sample(False).data + noise), on_cap=caps.append) is None
+    assert caps == ["magic-scan-capped"]
+    warnings = [message for level, message in bn.logs if level == "warn"]
+    assert any("detection found nothing, but at least 1024 UPX! markers" in message for message in warnings)
+    bn.logs.clear()
+    assert A.detect_view(pe_view(pe_sample(False).data + noise)) is None  # logged without a hook too
+    assert any("found nothing" in message for level, message in bn.logs if level == "warn")
+    with pytest.raises(NotPackedError, match="scan stopped early: at least 1024 UPX! markers"):
+        A.unpack_view(pe_view(pe_sample(False).data + noise))
+    with pytest.raises(NotPackedError) as excinfo:
+        A.unpack_view(pe_view(pe_sample(False).data))
+    assert "stopped early" not in str(excinfo.value)

@@ -262,3 +262,16 @@ def test_embedded_and_cap_evidence_in_the_report():
 def test_confidence_legend_covers_unconfirmed_elf_chains():
     assert "first ELF block could not be confirmed" in R.CONFIDENCE_LEGEND
     assert "wiped" in R.CONFIDENCE_LEGEND and "100%" in R.CONFIDENCE_LEGEND
+
+
+def test_not_packed_report_says_when_the_scan_stopped_early():
+    assert R.detection_summary(None) == "No UPX packing detected."
+    assert R.detection_markdown(None) == "# UPX detection\n\nNo UPX structures were found in this file.\n"
+    caps = [D.EVIDENCE_MAGIC_CAPPED, D.EVIDENCE_PROBES_CAPPED]
+    summary = R.detection_summary(None, caps)
+    assert summary.startswith("No UPX packing detected, but the scan stopped early: at least 1024 UPX! markers")
+    assert "more than 64 candidate block chains" in summary
+    md = R.detection_markdown(None, "a.bin", caps)
+    assert "No UPX structures were found in this file." in md
+    assert "The scan stopped early: at least 1024 UPX! markers" in md
+    assert "first-block-class-mismatch" != R.describe_evidence("first-block-class-mismatch")

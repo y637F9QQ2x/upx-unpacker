@@ -406,3 +406,14 @@ def test_settings_wording(plugin):
     assert schemas[A.SETTING_MAX_OUTPUT]["title"] == "Maximum Input / Output Size (MiB)"
     assert "Detect UPX never changes the view" in schemas[A.SETTING_ANNOTATE]["description"]
     assert "app.unpacked.exe" in schemas[A.SETTING_SUFFIX]["description"]
+
+
+def test_detect_report_says_when_the_scan_stopped_early(plugin, tmp_path):
+    bn._set_ui_enabled(True)
+    view = packed_view(tmp_path, pe_sample(False).data + b"UPX!" * 1100, "noisy.exe")
+    task = plugin.cmd_detect(view)
+    assert task.info is None
+    markdown = reports()[0][2]
+    assert "No UPX structures were found in this file." in markdown
+    assert "The scan stopped early: at least 1024 UPX! markers" in markdown
+    assert any("No UPX packing detected, but the scan stopped early" in message for _, message in bn.logs)

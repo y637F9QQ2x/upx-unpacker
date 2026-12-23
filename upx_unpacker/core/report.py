@@ -46,6 +46,10 @@ _EVIDENCE: Mapping[str, str] = MappingProxyType({
     "first-block-is-foreign-elf-header": (
         "first compressed block decompresses to an ELF header of another class or byte order than this file"
     ),
+    "first-block-class-mismatch": (
+        "first compressed block decompresses to an ELF header of this file's machine but of another class or "
+        "byte order: this file's ELF class or byte order field was probably altered"
+    ),
     "no-block-chain": "no compressed block chain was found",
     "embedded-file": (
         "the UPX data belongs to a UPX-packed file embedded in this one (for example appended as an overlay), "
@@ -100,8 +104,16 @@ def _release(info: UPXInfo) -> str:
     return "unknown"
 
 
-def detection_summary(info: Optional[UPXInfo]) -> str:
+def _caps_note(caps: Sequence[str]) -> str:
+    """Why a "not packed" answer may be incomplete: the scan caps that were hit."""
+    return "; ".join(describe_evidence(token) for token in caps)
+
+
+def detection_summary(info: Optional[UPXInfo], caps: Sequence[str] = ()) -> str:
+    """One-line summary; *caps* are the scan caps hit when *info* is ``None``."""
     if info is None:
+        if caps:
+            return f"No UPX packing detected, but the scan stopped early: {_caps_note(caps)}."
         return "No UPX packing detected."
     ok, reason = info.unpack_support()
     packer = f"UPX {info.release}" if info.release else "UPX"
@@ -116,10 +128,14 @@ def _table(rows: Sequence[Tuple[str, str]]) -> str:
     return "| Field | Value |\n|---|---|\n" + "".join(f"| {key} | {value} |\n" for key, value in rows)
 
 
-def detection_markdown(info: Optional[UPXInfo], name: str = "") -> str:
+def detection_markdown(info: Optional[UPXInfo], name: str = "", caps: Sequence[str] = ()) -> str:
+    """Markdown report; *caps* are the scan caps hit when *info* is ``None``."""
     title = f"# UPX detection{_title_name(name)}\n\n"
     if info is None:
-        return title + "No UPX structures were found in this file.\n"
+        text = title + "No UPX structures were found in this file.\n"
+        if caps:
+            text += f"\nThe scan stopped early: {_caps_note(caps)}.\n"
+        return text
     ph = info.packheader
     ok, reason = info.unpack_support()
     filter_text = "-"

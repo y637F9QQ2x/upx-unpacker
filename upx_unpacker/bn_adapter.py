@@ -269,10 +269,26 @@ def same_file(path: str, other: Optional[str]) -> bool:
 
 
 def detect_view(
-    bv: Any, options: Optional[UnpackOptions] = None, should_cancel: Optional[Callable[[], bool]] = None
+    bv: Any,
+    options: Optional[UnpackOptions] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+    on_cap: Optional[Callable[[str], None]] = None,
 ) -> Optional[UPXInfo]:
+    """Detect UPX in *bv*; *on_cap* receives the scan caps hit when nothing was found."""
     opts = options or get_options()
-    return _warn_caps(detect_upx(read_file_bytes(bv, opts.max_output), should_cancel=should_cancel))
+    data = read_file_bytes(bv, opts.max_output)
+    return _warn_caps(detect_upx(data, should_cancel=should_cancel, on_cap=_cap_logger(on_cap)))
+
+
+def _cap_logger(forward: Optional[Callable[[str], None]] = None) -> Callable[[str], None]:
+    """An ``on_cap`` hook that logs each cap of a scan that found nothing, then passes it on."""
+
+    def note(token: str) -> None:
+        log_warn(f"detection found nothing, but {describe_evidence(token)}")
+        if forward is not None:
+            forward(token)
+
+    return note
 
 
 def _warn_caps(info: Optional[UPXInfo]) -> Optional[UPXInfo]:
@@ -292,9 +308,11 @@ def unpack_view(
 ) -> UnpackResult:
     opts = options or get_options()
     data = read_file_bytes(bv, opts.max_output)
-    info = _warn_caps(detect_upx(data, should_cancel=should_cancel))
+    caps: List[str] = []
+    info = _warn_caps(detect_upx(data, should_cancel=should_cancel, on_cap=_cap_logger(caps.append)))
     if info is None:
-        raise NotPackedError("no UPX structures were found in this file")
+        note = f" (the scan stopped early: {'; '.join(describe_evidence(t) for t in caps)})" if caps else ""
+        raise NotPackedError("no UPX structures were found in this file" + note)
     return unpack(data, opts, info=info, should_cancel=should_cancel, progress=progress)
 
 

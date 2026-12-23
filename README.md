@@ -196,8 +196,11 @@ print(hex(result.oep_address), result.complete, result.issues, result.notes)
   is recognised for a PE file whose PackHeader lies in the overlay or was
   written for the other bitness (and that has no UPX section names or
   layout itself), and for an ELF file whose block chain decompresses to an
-  ELF header of another class or byte order. An embedded file that matches
-  the outer file in these respects is still reported as the file itself.
+  ELF header of another byte order, or of another class and machine. A block
+  chain whose ELF header has this file's machine but another class is taken
+  as this file's own (with an altered class field). An embedded file that
+  matches the outer file in these respects is still reported as the file
+  itself.
 - Android shared libraries packed with `--android-shlib`, and shared
   libraries packed by UPX 3.9x (whose first block is not the ELF header), are
   rejected with a clear error.

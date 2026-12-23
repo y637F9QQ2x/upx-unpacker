@@ -266,6 +266,70 @@ def test_elf_with_packed_elf_of_other_byte_order_is_embedded():
     assert info is None or not info.unpackable
 
 
+@pytest.mark.parametrize("outer_be", [False, True])
+def test_elf_with_packed_elf_of_other_byte_order_is_reported_as_embedded(outer_be):
+    from upx_unpacker.core.unpack import unpack
+
+    outer = elf_sample(True, outer_be).data
+    inner = packed_elf(True, not outer_be, 8, 0x49)
+    blob = outer + inner.data
+    info = D.detect_upx(blob)
+    # The chain parses only in the inner file's byte order; it is still found and marked embedded.
+    assert info is not None and info.is_elf and info.embedded
+    assert info.l_info_offset == len(outer) + inner.l_info_offset == info.embedded_offset
+    assert "first-block-is-foreign-elf-header" in info.evidence and info.confidence <= 20
+    assert not info.unpackable
+    with pytest.raises(UnsupportedError, match="embedded"):
+        unpack(blob, info=info)
+
+
+def test_other_byte_order_chain_without_foreign_header_is_ignored():
+    # A chain that parses only in the other byte order is kept only when its first block is an
+    # ELF header of another byte order; otherwise it would be read with the wrong byte order.
+    outer = elf_sample(True, False).data
+    inner = packed_elf(True, True, 8, 0x49)
+    data = bytearray(inner.data)
+    b_off = inner.l_info_offset + D.L_INFO_SIZE + D.P_INFO_SIZE
+    sz_cpr = struct.unpack_from(">I", data, b_off + 4)[0]
+    data[b_off + 12 : b_off + 12 + sz_cpr] = bytes(sz_cpr)  # the first block no longer decompresses
+    info = D.detect_upx(outer + bytes(data))
+    assert info is None or (not info.embedded and info.l_info is None)
+
+
+@pytest.mark.parametrize("is64", [False, True])
+def test_tampered_elf_class_keeps_its_own_chain(is64):
+    from upx_unpacker.core.unpack import unpack
+
+    packed = bytearray(packed_elf(is64, False, 8, 0x49).data)
+    packed[4] = 1 if is64 else 2  # EI_CLASS altered; the block chain is still this file's own
+    info = D.detect_upx(bytes(packed))
+    assert info is not None and info.is_elf and not info.embedded
+    assert D.EVIDENCE_EMBEDDED not in info.evidence and "first-block-class-mismatch" in info.evidence
+    assert info.confidence > 20 and info.unpackable
+    with pytest.raises(ParseError, match="class or byte order differs"):
+        unpack(bytes(packed), info=info)
+
+
+def test_probe_first_block_tells_an_altered_class_from_an_embedded_file():
+    data = elf_sample(True, False).data
+    header = D.parse_elf_header(data)
+
+    def block(payload):
+        raw = data + struct.pack("<II", len(payload), len(payload)) + bytes((0, 0, 0, 0)) + payload
+        return raw, D.parse_b_info(raw, len(data))
+
+    other_class_same_machine = b"\x7fELF" + bytes((1, 1)) + bytes(12) + data[18:20] + bytes(14)
+    other_order_same_machine = b"\x7fELF" + bytes((2, 2)) + bytes(12) + data[18:20][::-1] + bytes(14)
+    other_class_other_machine = b"\x7fELF" + bytes((1, 1)) + bytes(12) + struct.pack("<H", 3) + bytes(14)
+    for payload, expected in (
+        (other_class_same_machine, D._PROBE_CLASS_MISMATCH),
+        (other_order_same_machine, D._PROBE_FOREIGN_ELF),
+        (other_class_other_machine, D._PROBE_FOREIGN_ELF),
+    ):
+        raw, b = block(payload)
+        assert D._probe_first_block(raw, b, 0, header) == expected
+
+
 def test_probe_first_block_results():
     header = D.parse_elf_header(elf_sample(True, False).data)
 
@@ -323,6 +387,43 @@ def test_packheader_cap_is_reported(monkeypatch):
     assert len(D.find_packheaders(good * 3)) == 2
     found, capped = D._scan_packheaders(good)
     assert len(found) == 1 and not capped
+
+
+def test_packheader_cap_is_not_reported_for_exactly_the_limit(monkeypatch):
+    monkeypatch.setattr(D, "_MAX_MAGIC_HITS", 2)
+    good = pb.packheader(13, 9, 8, 8, 1, 2, 0x100, 0x80, 0x200, 0, 0)
+    found, capped = D._scan_packheaders(good * 2)
+    assert len(found) == 2 and not capped
+    found, capped = D._scan_packheaders(good * 2 + bytes(64))
+    assert len(found) == 2 and not capped
+    # Without the magic every position is tried; the cap is reported only for a third header.
+    found, capped = D._scan_packheaders(good * 2, require_magic=False)
+    assert len(found) == 2 and not capped
+    found, capped = D._scan_packheaders(good * 3, require_magic=False)
+    assert len(found) == 2 and capped
+
+
+def test_cap_is_reported_when_nothing_is_found():
+    noise = b"UPX!" * (D._MAX_MAGIC_HITS + 10)
+    for data in (bytes(64) + noise, pe_sample(False).data + noise, elf_sample(True, False).data + noise):
+        caps = []
+        assert D.detect_upx(data, on_cap=caps.append) is None
+        assert caps == [D.EVIDENCE_MAGIC_CAPPED]
+        assert D.detect_upx(data) is None  # the hook is optional
+    caps = []
+    assert D.detect_upx(pe_sample(False).data, on_cap=caps.append) is None and caps == []
+    info = D.detect_upx(packed_pe(False, 8, 0x26).data + noise, on_cap=caps.append)
+    assert info is not None and D.EVIDENCE_MAGIC_CAPPED in info.evidence and caps == []  # listed in evidence
+
+
+def test_probe_cap_is_reported_when_nothing_is_found(monkeypatch):
+    monkeypatch.setattr(D, "_MAX_PROBES", 0)
+    # l_info with the UPX! magic, an implausible p_info and a plausible first block: an unprobed
+    # chain like this is skipped, so nothing is found, and the skipped probe is reported.
+    chain = bytes(4) + b"UPX!" + bytes(4) + bytes(12) + struct.pack("<II", 0x40, 0x20) + bytes(4)
+    caps = []
+    assert D.detect_upx(elf_sample(True, False).data + chain + bytes(0x40), on_cap=caps.append) is None
+    assert caps == [D.EVIDENCE_PROBES_CAPPED]
 
 
 def test_elf_without_chain_reports_the_magic_cap():

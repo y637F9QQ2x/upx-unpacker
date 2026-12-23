@@ -213,11 +213,12 @@ class UnpackTask(binaryninja.BackgroundTaskThread):
         name = _view_name(self.bv)
         if self.mode == MODE_DETECT:
             self.progress = f"{TITLE}: {self.label} - scanning for UPX structures"
-            self.info = adapter.detect_view(self.bv, should_cancel=self._should_cancel)
+            caps: List[str] = []
+            self.info = adapter.detect_view(self.bv, should_cancel=self._should_cancel, on_cap=caps.append)
             if self.info is not None:
                 adapter.remember_detection(self.bv)  # even heavily tampered files get the unpack commands
             title = f"UPX detection - {name}" if name else "UPX detection"
-            _report(title, detection_markdown(self.info, name), detection_summary(self.info))
+            _report(title, detection_markdown(self.info, name, caps), detection_summary(self.info, caps))
             return
         self.progress = f"{TITLE}: {self.label} - decompressing"
         result = adapter.unpack_view(self.bv, should_cancel=self._should_cancel, progress=self._progress)
