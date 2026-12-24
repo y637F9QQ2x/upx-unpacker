@@ -43,7 +43,7 @@ little and big endian) files. It reads:
   identification string is still present.
 
 The result says whether this plugin can unpack the file, and if not, why.
-Tampered files have fallbacks:
+Detection still works on tampered files:
 
 - a PackHeader whose magic was wiped is still found through its checksum;
 - an ELF block chain without magic is found by a structure scan;
@@ -150,19 +150,20 @@ Detection and unpacking run in a cancellable background task that reports how
 many MiB have been decompressed; Clear Annotations and the Transform run
 immediately. Each report shows:
 
-- the *Status* row: `complete`, or `INCOMPLETE` when something could not be
-  restored, for example an unsupported filter, a checksum mismatch or an
+- The *Status* row says `complete`, or `INCOMPLETE` when something could not
+  be restored, for example an unsupported filter, a checksum mismatch or an
   import table that could not be rebuilt. The problems are listed under
   *Problems that affect the output*, and an incomplete result is also
   flagged in the report title and logged as a warning. `filter guessed` is
   added when the PackHeader was missing and the branch filter had to be
   guessed (see *Limitations*); it also appears in the *Filter* row and the
   report title and is logged as a warning.
-- under *Notes*, informational messages, such as the payload having been
-  found by probing;
-- the original entry point as a virtual address and, for PE files, also as an
-  RVA, plus what was restored (relocations, resources and so on);
-- under *Changes to this view*, which comments, labels and tags were added,
+- *Notes* lists informational messages, such as the payload having been
+  found by probing.
+- The original entry point is given as a virtual address and, for PE files,
+  also as an RVA, together with what was restored (relocations, resources
+  and so on).
+- *Changes to this view* lists the comments, labels and tags that were added,
   or why the entry point could not be marked: it is not mapped in this view,
   or you already have your own comment or label there. Existing user
   comments and labels are never overwritten.
