@@ -86,7 +86,7 @@ def test_version(manifest):
     from upx_unpacker import __version__
 
     version = manifest["version"]
-    assert version == "1.0.6" == __version__
+    assert version == "1.0.7" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 
