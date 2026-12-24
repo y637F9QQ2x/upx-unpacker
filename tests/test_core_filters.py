@@ -65,7 +65,7 @@ def test_ctok_conditional_jump_known_vector():
     assert F.unfilter(res.data, 0x49, 0x100, 0) == data
     # 0x46 (CALL/JMP) leaves the conditional jump alone.
     assert F.apply_filter(data, 0x46, 0x100).data == data
-    # A real unpacker that ignores Jcc leaves the absolute value in place: the old bug.
+    # Undoing 0x46 instead of 0x49 ignores the Jcc and leaves the absolute value in place.
     assert F.unfilter(res.data, 0x46, 0x100, 0) == res.data
 
 

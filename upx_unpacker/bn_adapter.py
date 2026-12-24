@@ -48,7 +48,7 @@ SETTING_ANNOTATE = "upx_unpacker.annotateView"
 SETTING_TRANSFORM = "upx_unpacker.registerTransform"
 
 DEFAULT_MAX_OUTPUT_MIB = 256
-#: The suite-wide cap on decompressed output (256 MiB); larger saved values are clamped.
+#: Cap on decompressed output (256 MiB); larger saved values are clamped.
 MAX_OUTPUT_MIB = 256
 DEFAULT_SUFFIX = ".unpacked"
 LIMIT_HINT = (

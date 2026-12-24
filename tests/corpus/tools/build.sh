@@ -53,7 +53,7 @@ __attribute__((constructor)) static void lib_init(void) { initialized = 1; }
 int lib_entry(int x) { return run_all(x) + initialized; }
 EOF
 
-# ---------------- Linux (glibc) ----------------
+# Linux (glibc)
 gcc -O1 -o $W/orig/amd64_pie main_libc.c gen_libc.c
 gcc -O1 -no-pie -o $W/orig/amd64_exec main_libc.c gen_libc.c
 gcc -O1 -no-pie -Wl,-z,noseparate-code -o $W/orig/amd64_nosep main_libc.c gen_libc.c
@@ -65,7 +65,7 @@ aarch64-linux-gnu-gcc -O1 -no-pie -o $W/orig/arm64_exec main_libc.c gen_libc.c
 aarch64-linux-gnu-gcc -O1 -o $W/orig/arm64_pie main_libc.c gen_libc.c
 powerpc64-linux-gnu-gcc -O1 -no-pie -o $W/orig/ppc64_exec main_libc.c gen_libc.c
 
-# ---------------- Linux (freestanding, clang + lld) ----------------
+# Linux (freestanding, clang + lld)
 FREE="-O1 -nostdlib -static -ffreestanding -fno-stack-protector -fuse-ld=lld -Wl,-e,_start"
 clang --target=armv7a-linux-gnueabi $FREE -o $W/orig/arm_exec main_free.c gen_free.c
 clang --target=armebv7a-linux-gnueabi $FREE -o $W/orig/armeb_exec main_free.c gen_free.c
@@ -74,7 +74,7 @@ clang --target=powerpc64le-linux-gnu $FREE -o $W/orig/ppc64le_exec main_free.c g
 clang --target=mips-linux-gnu $FREE -o $W/orig/mips_exec main_free.c gen_free.c
 clang --target=mipsel-linux-gnu $FREE -o $W/orig/mipsel_exec main_free.c gen_free.c
 
-# ---------------- Windows ----------------
+# Windows
 cat > app.manifest <<'EOF'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity name="upx.corpus.sample" version="1.0.0.0" type="win32"/></assembly>
