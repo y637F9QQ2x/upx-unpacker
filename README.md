@@ -2,107 +2,134 @@
 
 Detects and unpacks UPX-packed PE and ELF files inside Binary Ninja. It is a
 small Python re-implementation of what `upx -d` does for these formats, with
-no external tools, native code or network access. UPX itself stays the
-authoritative unpacker; this plugin aims to give the same result without
-leaving Binary Ninja, and its output has been compared with real UPX output.
+no external tools, native code or network access.
 
-## What you get
+## Features
 
-- **The same file as `upx -d`.** During development the output was compared
-  with `upx -d` output for 42 files packed by the official UPX 3.96, 4.2.4
-  and 5.3.1 releases (x86, x64, ARM, ARM64, PowerPC, MIPS and RISC-V; each
-  file against `upx -d` of the release that packed it). Release 1.0.0
-  shipped those files; the current tree does not, because they are compiled
-  binaries that contain UPX's own loader code (see *Development*), but the
-  comparison can be re-run as an opt-in test.
-  - ELF output is byte-identical (and identical to the original file).
-  - PE output matches the `upx -d` of UPX 5.3.1 byte for byte, apart from the
-    PE checksum, which the plugin recomputes (`upx -d` leaves it at 0).
-  - Older releases' `upx -d` leaves out PE data that the plugin restores, so
-    for files packed by them the output differs from that release's `upx -d`
-    and matches what UPX 5.3.1's `upx -d` produces, which is closer to the
-    original file:
-    - UPX 4.2.4 clears the debug directory entry;
-    - UPX 3.96 clears it too, writes `SizeOfHeaders` 0x1000 instead of the
-      original value, and for EXE files leaves the base relocations empty
-      (a zero directory entry and a zeroed `.reloc` section).
+### Output compared with `upx -d`
 
-    The corpus manifest lists these fields per sample (`normalize`); the
-    comparison zeroes them, and checks that the output for the older files
-    equals UPX 5.3.1's `upx -d` output.
-  - `--exact` PE files come back as the original file.
-- **Detection** of PE (PE32 / PE32+: x86, x64 and ARM64) and ELF (32/64-bit,
-  little and big endian) files:
-  - the `UPX!` PackHeader, validated by its checksum;
-  - the ELF `l_info` / `p_info` / `b_info` block chain and the trailing
-    PackHeader, with the big-endian field order of the big-endian formats;
-  - the UPX release that packed the file (for example `UPX 4.2.4`), when its
-    identification string is still present;
-  - whether this plugin can unpack the file, and if not, why;
-  - fallbacks for tampered files:
-    - a PackHeader whose magic was wiped is still found through its checksum;
-    - an ELF block chain without magic is found by a structure scan;
-    - a PE file whose PackHeader was wiped or overwritten is recognised by its
-      section layout.
-- **Decompression**: NRV2B, NRV2D and NRV2E with 8-, 16- and 32-bit bit
-  buffers (UPX methods 2-10), LZMA (method 14) and raw DEFLATE (method 15).
-  LZMA streams with `lc + lp > 4`, which the standard-library decoder
-  refuses, use a built-in decoder. Every decoder bounds its output and
-  rejects corrupt or truncated input.
-- **Branch filters**, undone so that the branch targets match `upx -d`:
-  - x86 / x64: `0x11`-`0x19` (absolute CALL/JMP), `0x24`-`0x26`, `0x36`,
-    `0x46` (marker CALL/JMP), `0x49` (CALL/JMP plus 6-byte Jcc), `0x80`-`0x87`
-    (MRU variants);
-  - ARM `0x50` / `0x51` (BL, little / big endian), ARM64 `0x52` / `0x53`,
-    PowerPC `0xd0` and RISC-V `0x55`.
-- **PE restoration**:
-  - original headers and section table, sections at their original file
-    offsets, and the overlay;
-  - the import directory rebuilt at its original RVA, including kernel32
-    imports by ordinal;
-  - base relocations: the preprocessed pointers are restored and the
-    `.reloc` table is rebuilt;
-  - exports that UPX moved (DLLs, with forwarders);
-  - resources that UPX kept uncompressed (icons, version information,
-    manifest), the icon-group count, and the resource directory where UPX
-    cleared it.
-- **ELF restoration**:
-  - every `PT_LOAD` segment and the data between and after them (for example
-    `-z separate-code` gaps, section headers and debug information);
-  - shared libraries: the uncompressed prefix, the writable segments and the
-    original `DT_INIT` value;
-  - the older whole-file stream formats (`linux/i386`, `linux/sh386`,
-    `bsd/i386`).
-- **Damaged input is recovered where possible**:
-  - payload sizes in the PackHeader that are wrong;
-  - no PackHeader at all: the payload, the filter and the `--exact` layout
-    are found by probing. The filter is inferred from the call and jump
-    targets alone, so the report then says `complete, filter guessed` (see
-    *Limitations*);
-  - zeroed or inflated `p_info` values and zeroed block methods;
-  - a PE import table that is damaged part-way: the DLLs before the damage
-    are restored and the report says where it stopped.
-- **Checksums**: the Adler-32 checksums of PE and ELF payloads are verified.
-  A mismatch is listed in the report, or refused when you enable
-  *Verify Checksums*.
+During development the output was compared with `upx -d` output for 42 files
+packed by the official UPX 3.96, 4.2.4 and 5.3.1 releases (x86, x64, ARM,
+ARM64, PowerPC, MIPS and RISC-V; each file against `upx -d` of the release
+that packed it). The comparison can be re-run as an opt-in test (see
+*Development*).
+
+- ELF output is byte-identical (and identical to the original file).
+- PE output matches the `upx -d` of UPX 5.3.1 byte for byte, apart from the
+  PE checksum, which the plugin recomputes (`upx -d` leaves it at 0).
+- Older releases' `upx -d` leaves out PE data that the plugin restores, so
+  for files packed by them the output differs from that release's `upx -d`
+  and matches what UPX 5.3.1's `upx -d` produces, which is closer to the
+  original file:
+  - UPX 4.2.4 clears the debug directory entry;
+  - UPX 3.96 clears it too, writes `SizeOfHeaders` 0x1000 instead of the
+    original value, and for EXE files leaves the base relocations empty
+    (a zero directory entry and a zeroed `.reloc` section).
+
+  The corpus manifest lists these fields per sample (`normalize`); the
+  comparison zeroes them, and checks that the output for the older files
+  equals UPX 5.3.1's `upx -d` output.
+- `--exact` PE files come back as the original file.
+
+### Detection
+
+Detection handles PE (PE32 / PE32+: x86, x64 and ARM64) and ELF (32/64-bit,
+little and big endian) files. It reads:
+
+- the `UPX!` PackHeader, validated by its checksum;
+- the ELF `l_info` / `p_info` / `b_info` block chain and the trailing
+  PackHeader, with the big-endian field order of the big-endian formats;
+- the UPX release that packed the file (for example `UPX 4.2.4`), when its
+  identification string is still present.
+
+The result says whether this plugin can unpack the file, and if not, why.
+Tampered files have fallbacks:
+
+- a PackHeader whose magic was wiped is still found through its checksum;
+- an ELF block chain without magic is found by a structure scan;
+- a PE file whose PackHeader was wiped or overwritten is recognized by its
+  section layout.
+
+### Decompression
+
+The plugin decodes NRV2B, NRV2D and NRV2E with 8-, 16- and 32-bit bit
+buffers (UPX methods 2-10), LZMA (method 14) and raw DEFLATE (method 15).
+LZMA streams with `lc + lp > 4`, which the standard-library decoder refuses,
+use a built-in decoder. Every decoder bounds its output and rejects corrupt
+or truncated input.
+
+### Branch filters
+
+These filters are undone so that the branch targets match `upx -d`:
+
+- x86 / x64: `0x11`-`0x19` (absolute CALL/JMP), `0x24`-`0x26`, `0x36`,
+  `0x46` (marker CALL/JMP), `0x49` (CALL/JMP plus 6-byte Jcc), `0x80`-`0x87`
+  (MRU variants);
+- ARM `0x50` / `0x51` (BL, little / big endian), ARM64 `0x52` / `0x53`,
+  PowerPC `0xd0` and RISC-V `0x55`.
+
+### PE restoration
+
+An unpacked PE file gets back:
+
+- its original headers and section table, sections at their original file
+  offsets, and the overlay;
+- the import directory, rebuilt at its original RVA, including kernel32
+  imports by ordinal;
+- base relocations: the preprocessed pointers are restored and the
+  `.reloc` table is rebuilt;
+- exports that UPX moved (DLLs, with forwarders);
+- resources that UPX kept uncompressed (icons, version information,
+  manifest), the icon-group count, and the resource directory where UPX
+  cleared it.
+
+### ELF restoration
+
+For ELF files the output contains:
+
+- every `PT_LOAD` segment and the data between and after them (for example
+  `-z separate-code` gaps, section headers and debug information);
+- for shared libraries, the uncompressed prefix, the writable segments and
+  the original `DT_INIT` value.
+
+The older whole-file stream formats (`linux/i386`, `linux/sh386`,
+`bsd/i386`) are unpacked as well.
+
+### Damaged input
+
+The plugin recovers what it can when:
+
+- payload sizes in the PackHeader are wrong;
+- there is no PackHeader at all: the payload, the filter and the `--exact`
+  layout are found by probing, and the report says
+  `complete, filter guessed` (see *Limitations*);
+- `p_info` values are zeroed or inflated, or block methods are zeroed;
+- a PE import table is damaged part-way: the DLLs before the damage are
+  restored and the report says where it stopped.
+
+### Checksums
+
+The Adler-32 checksums of PE and ELF payloads are verified. A mismatch is
+listed in the report; with *Verify Checksums* enabled, the plugin refuses to
+unpack instead.
 
 ## Installation
 
-- **Extension Manager:** `Plugins > Manage Extensions`, search for
-  `UPX Unpacker` and install it (once it is listed there).
-- **Manually:** clone or unpack this repository into the Binary Ninja user
-  plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+Search for `UPX Unpacker` in the Extension Manager
+(`Plugins > Manage Extensions`) and install it. To install by hand, clone or
+unpack this repository into the Binary Ninja user plugin folder
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 
-  ```
-  git clone https://github.com/y637F9QQ2x/upx-unpacker
-  ```
+```
+git clone https://github.com/y637F9QQ2x/upx-unpacker
+```
 
 Requires Binary Ninja build 10601 or newer with Python 3. There are no Python
 dependencies outside the standard library.
 
 ## Usage
 
-The commands are in the **Plugins > UPX Unpacker** menu and in the command
+The commands are in the *Plugins > UPX Unpacker* menu and in the command
 palette:
 
 | Command | What it does | Changes the open view? |
@@ -110,7 +137,7 @@ palette:
 | Plugins > UPX Unpacker > `Detect UPX` | Reports the format, UPX release, method, filter and confidence, and whether the file can be unpacked, with the evidence in plain words. | No |
 | Plugins > UPX Unpacker > `Unpack to File...` | Unpacks the file behind the current view and asks where to save it (default `<name>.unpacked<.ext>` next to the input). | Only if *Annotate View After Unpacking* is on (the default) |
 | Plugins > UPX Unpacker > `Unpack and Open...` | Like *Unpack to File...*, but opens the result in a new tab right away. | As above |
-| Plugins > UPX Unpacker > `Mark Original Entry Point` | Unpacks in memory and bookmarks where the original entry point will be once the code is decompressed: a `[UPX]` comment, the label `upx_original_entry` and a `UPX` tag. Then it moves the view there. The view stays packed, so the bytes at that address are not the real code yet. Use *Unpack to File...* to analyse the code. Only the PE or ELF view has load addresses (a rebased view is marked at the rebased address); in the Raw view the command reports that the entry point is not mapped. | Yes |
+| Plugins > UPX Unpacker > `Mark Original Entry Point` | Unpacks in memory and bookmarks where the original entry point will be once the code is decompressed: a `[UPX]` comment, the label `upx_original_entry` and a `UPX` tag. Then it moves the view there. The view stays packed, so the bytes at that address are not the real code yet. Use *Unpack to File...* to analyze the code. Only the PE or ELF view has load addresses (a rebased view is marked at the rebased address); in the Raw view the command reports that the entry point is not mapped. | Yes |
 | Plugins > UPX Unpacker > `Clear Annotations` | Removes every comment, label, tag and metadata entry that UPX Unpacker added, in one undo step. Offered only after the plugin stored something in the view. | Yes |
 
 The unpack and mark commands are offered only for files that look UPX packed:
@@ -123,31 +150,29 @@ Detection and unpacking run in a cancellable background task that reports how
 many MiB have been decompressed; Clear Annotations and the Transform run
 immediately. Each report shows:
 
-- **Status** - `complete`, or `INCOMPLETE` when something could not be
-  restored. Examples are an unsupported filter, a checksum mismatch or an
+- the *Status* row: `complete`, or `INCOMPLETE` when something could not be
+  restored, for example an unsupported filter, a checksum mismatch or an
   import table that could not be rebuilt. The problems are listed under
-  *Problems that affect the output*. An incomplete result is also flagged in
-  the report title and logged as a warning. `filter guessed` is added when
-  the PackHeader was missing and the branch filter had to be inferred from
-  the code (also shown in the *Filter* row and the report title, and logged
-  as a warning): the branch targets are then only as right as that guess.
-- **Notes** - informational messages, such as the payload having been found
-  by probing.
-- The original entry point as a virtual address and, for PE files, also as an
-  RVA, plus what was restored (relocations, resources and so on).
-- **Changes to this view** - which comments, labels and tags were added, or
-  why the entry point could not be marked: it is not mapped in this view, or
-  you already have your own comment or label there. Existing user comments
-  and labels are never overwritten.
+  *Problems that affect the output*, and an incomplete result is also
+  flagged in the report title and logged as a warning. `filter guessed` is
+  added when the PackHeader was missing and the branch filter had to be
+  guessed (see *Limitations*); it also appears in the *Filter* row and the
+  report title and is logged as a warning.
+- under *Notes*, informational messages, such as the payload having been
+  found by probing;
+- the original entry point as a virtual address and, for PE files, also as an
+  RVA, plus what was restored (relocations, resources and so on);
+- under *Changes to this view*, which comments, labels and tags were added,
+  or why the entry point could not be marked: it is not mapped in this view,
+  or you already have your own comment or label there. Existing user
+  comments and labels are never overwritten.
 
 ### Transform
 
-A decode transform named **UPX** is registered:
-
-- **In the hex view**: select the whole file (or open the Raw view), choose
-  *Transform > Unpack > UPX* and copy or save the result.
-- **From Python**: `binaryninja.Transform["UPX"].decode(data)` returns the
-  unpacked bytes.
+A decode transform named `UPX` is registered. In the hex view, select the
+whole file (or open the Raw view), choose *Transform > Unpack > UPX* and copy
+or save the result. From Python, `binaryninja.Transform["UPX"].decode(data)`
+returns the unpacked bytes.
 
 The transform runs synchronously on the calling thread (from the Transform
 menu, the UI thread) and cannot be cancelled. Input larger than *Maximum
@@ -193,7 +218,7 @@ print(hex(result.oep_address), result.complete, result.issues, result.notes)
 - The CL1B, ZSTD and BZIP2 methods are not supported.
 - A UPX-packed file embedded in another file is reported as embedded, with
   its offset, and is not unpacked: carve it out and open it on its own. This
-  is recognised for a PE file whose PackHeader lies in the overlay or was
+  is recognized for a PE file whose PackHeader lies in the overlay or was
   written for the other bitness (and that has no UPX section names or
   layout itself), and for an ELF file whose block chain decompresses to an
   ELF header of another byte order, or of another class and machine. A block
@@ -203,7 +228,7 @@ print(hex(result.oep_address), result.complete, result.issues, result.notes)
   itself.
 - Android shared libraries packed with `--android-shlib`, and shared
   libraries packed by UPX 3.9x (whose first block is not the ELF header), are
-  rejected with a clear error.
+  rejected with an error.
 - On Linux, UPX packs shared libraries that have `DT_INIT`, and that case is
   restored. A library whose UPX loader is reached through `DT_INIT_ARRAY` or
   `DT_PREINIT_ARRAY` instead is unpacked, but that entry is not restored, so
@@ -221,7 +246,8 @@ print(hex(result.oep_address), result.complete, result.issues, result.notes)
   result is INCOMPLETE).
 - Decompression is pure Python: NRV runs at roughly 8-20 MB/s and LZMA uses
   the standard-library decoder. The built-in LZMA decoder for `lc + lp > 4`
-  (also used on Python builds without the `lzma` module) is much slower.
+  (also used on Python builds without the `lzma` module) is slower than the
+  standard-library decoder.
 
 ## Prior art
 
